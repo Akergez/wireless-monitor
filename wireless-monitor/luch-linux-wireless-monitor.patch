@@ -80,10 +80,30 @@ index 7b63f2d..cc8f8d3 100644
                  luch_proto::schema::assert_valid("welcome", &w.to_value());
              }
 diff --git a/luch-recv/src/input.rs b/luch-recv/src/input.rs
-index e9593cf..409ac30 100644
+index e9593cf..0054339 100644
 --- a/luch-recv/src/input.rs
 +++ b/luch-recv/src/input.rs
-@@ -62,6 +62,11 @@ pub enum Nav {
+@@ -46,12 +46,19 @@ const QUIET: Duration = Duration::from_millis(1500);
+ #[derive(Clone, Debug, PartialEq)]
+ pub enum Nav {
+     Move(f64, f64),
++    /// Relative pointer motion in logical pixels (from Wayland zwp_relative_pointer_v1).
++    RelMove(f64, f64),
+     /// `bit`: the pointer record's (0 left, 1 right, 2 middle, 3 back, 4 forward).
+     Button {
+         bit: u8,
+         down: bool,
+         at: (f64, f64),
+     },
++    /// Mouse button without absolute position (when pointer is locked in relative mode).
++    RelButton {
++        bit: u8,
++        down: bool,
++    },
+     /// Notches, positive up / right (GStreamer's sign).
+     Scroll {
+         dx: f64,
+@@ -62,6 +69,11 @@ pub enum Nav {
          name: String,
          down: bool,
      },
@@ -95,7 +115,53 @@ index e9593cf..409ac30 100644
      /// `at` None: lifted.
      Touch {
          id: u32,
-@@ -382,6 +387,21 @@ impl State {
+@@ -318,6 +330,8 @@ struct State {
+     pointer: Option<Pointer>,
+     /// Fractional wheel notches not yet sent.
+     wheel_rest: (f64, f64),
++    /// Fractional relative pointer motion (in 1/16 logical pixels) not yet sent.
++    rel_rest: (f64, f64),
+     keys_used: bool,
+     next_event: u16,
+     events: VecDeque<(u16, u16, bool, Instant)>,
+@@ -341,6 +355,19 @@ impl State {
+                 p.abs = Some((frac(*x), frac(*y)));
+                 "mouse"
+             }
++            Nav::RelMove(dx, dy) => {
++                let p = self.pointer.get_or_insert_with(Pointer::default);
++                p.abs = None;
++                self.rel_rest.0 += dx * 16.0;
++                self.rel_rest.1 += dy * 16.0;
++                let (ix, iy) = (self.rel_rest.0.trunc(), self.rel_rest.1.trunc());
++                self.rel_rest = (self.rel_rest.0 - ix, self.rel_rest.1 - iy);
++                p.rel = (
++                    p.rel.0.wrapping_add(ix as i32),
++                    p.rel.1.wrapping_add(iy as i32),
++                );
++                "mouse"
++            }
+             Nav::Button { bit, down, at } => {
+                 let p = self.pointer.get_or_insert_with(Pointer::default);
+                 p.abs = Some((frac(at.0), frac(at.1)));
+@@ -351,6 +378,16 @@ impl State {
+                 }
+                 "mouse"
+             }
++            Nav::RelButton { bit, down } => {
++                let p = self.pointer.get_or_insert_with(Pointer::default);
++                p.abs = None;
++                if *down {
++                    p.buttons |= 1 << bit;
++                } else {
++                    p.buttons &= !(1 << bit);
++                }
++                "mouse"
++            }
+             Nav::Scroll { dx, dy } => {
+                 let p = self.pointer.get_or_insert_with(Pointer::default);
+                 // GStreamer's up is positive; the record's down is.
+@@ -382,6 +419,21 @@ impl State {
                  self.next_event = self.next_event.wrapping_add(1);
                  "keyboard"
              }
@@ -117,7 +183,7 @@ index e9593cf..409ac30 100644
              Nav::Touch { id, at, pressure } => {
                  let t = self.touches.get_or_insert_with(BTreeMap::new);
                  match at {
-@@ -489,10 +509,15 @@ pub fn run(
+@@ -489,10 +541,15 @@ pub fn run(
              Ok(n) => {
                  last_nav = now;
                  // Ctrl+Alt+Esc: let go, or take control back. Not passed on.
@@ -324,10 +390,10 @@ index 3da438a..3e75e9f 100644
          codec: &str,
 diff --git a/luch-recv/src/wayland_host.rs b/luch-recv/src/wayland_host.rs
 new file mode 100644
-index 0000000..4274a8d
+index 0000000..f8a24e6
 --- /dev/null
 +++ b/luch-recv/src/wayland_host.rs
-@@ -0,0 +1,617 @@
+@@ -0,0 +1,759 @@
 +//! Native Wayland window host for `luch-recv` (`waylandsink` + `VideoOverlay`).
 +//!
 +//! Owns the `wl_surface` / `xdg_toplevel` so it can:
@@ -358,6 +424,12 @@ index 0000000..4274a8d
 +use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
 +    zwp_keyboard_shortcuts_inhibit_manager_v1, zwp_keyboard_shortcuts_inhibitor_v1,
 +};
++use wayland_protocols::wp::pointer_constraints::zv1::client::{
++    zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
++};
++use wayland_protocols::wp::relative_pointer::zv1::client::{
++    zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
++};
 +use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 +
 +use crate::input::Nav;
@@ -384,16 +456,23 @@ index 0000000..4274a8d
 +    seat: Option<wl_seat::WlSeat>,
 +    inhibit_mgr: Option<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1>,
 +    _inhibitor: Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1>,
++    pointer_constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
++    rel_pointer_mgr: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
++    locked_pointer: Option<zwp_locked_pointer_v1::ZwpLockedPointerV1>,
++    _rel_pointer: Option<zwp_relative_pointer_v1::ZwpRelativePointerV1>,
++    pointer_locked: bool,
 +    surface: Option<wl_surface::WlSurface>,
 +    _xdg_surface: Option<xdg_surface::XdgSurface>,
 +    _toplevel: Option<xdg_toplevel::XdgToplevel>,
-+    _pointer: Option<wl_pointer::WlPointer>,
++    pointer: Option<wl_pointer::WlPointer>,
 +    _keyboard: Option<wl_keyboard::WlKeyboard>,
 +    backing_pool: Option<wl_shm_pool::WlShmPool>,
 +    backing_buf: Option<wl_buffer::WlBuffer>,
 +    backing_size: (i32, i32),
 +    pointer_xy: (f64, f64),
 +    pending_size: (i32, i32),
++    held_ctrl: bool,
++    held_alt: bool,
 +    shared: Arc<Shared>,
 +}
 +
@@ -417,16 +496,23 @@ index 0000000..4274a8d
 +            seat: None,
 +            inhibit_mgr: None,
 +            _inhibitor: None,
++            pointer_constraints: None,
++            rel_pointer_mgr: None,
++            locked_pointer: None,
++            _rel_pointer: None,
++            pointer_locked: false,
 +            surface: None,
 +            _xdg_surface: None,
 +            _toplevel: None,
-+            _pointer: None,
++            pointer: None,
 +            _keyboard: None,
 +            backing_pool: None,
 +            backing_buf: None,
 +            backing_size: (0, 0),
 +            pointer_xy: (0.0, 0.0),
 +            pending_size: initial_size,
++            held_ctrl: false,
++            held_alt: false,
 +            shared: shared.clone(),
 +        };
 +
@@ -451,12 +537,27 @@ index 0000000..4274a8d
 +        surface.commit();
 +
 +        if let Some(seat) = state.seat.as_ref() {
-+            state._pointer = Some(seat.get_pointer(&qh, ()));
++            let pointer = seat.get_pointer(&qh, ());
 +            state._keyboard = Some(seat.get_keyboard(&qh, ()));
 +            if let Some(mgr) = state.inhibit_mgr.as_ref() {
 +                state._inhibitor = Some(mgr.inhibit_shortcuts(&surface, seat, &qh, ()));
 +                eprintln!("[luch-recv] requested Wayland keyboard-shortcuts-inhibit");
 +            }
++            if let Some(rel_mgr) = state.rel_pointer_mgr.as_ref() {
++                state._rel_pointer = Some(rel_mgr.get_relative_pointer(&pointer, &qh, ()));
++            }
++            if let Some(pc) = state.pointer_constraints.as_ref() {
++                state.locked_pointer = Some(pc.lock_pointer(
++                    &surface,
++                    &pointer,
++                    None,
++                    zwp_pointer_constraints_v1::Lifetime::Persistent,
++                    &qh,
++                    (),
++                ));
++                eprintln!("[luch-recv] requested Wayland pointer-lock + relative-pointer");
++            }
++            state.pointer = Some(pointer);
 +        }
 +
 +        let display_ptr = conn.backend().display_ptr() as usize;
@@ -723,6 +824,12 @@ index 0000000..4274a8d
 +                "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
 +                    state.inhibit_mgr = Some(registry.bind(name, version.min(1), qh, ()));
 +                }
++                "zwp_pointer_constraints_v1" => {
++                    state.pointer_constraints = Some(registry.bind(name, version.min(1), qh, ()));
++                }
++                "zwp_relative_pointer_manager_v1" => {
++                    state.rel_pointer_mgr = Some(registry.bind(name, version.min(1), qh, ()));
++                }
 +                _ => {}
 +            }
 +        }
@@ -855,10 +962,72 @@ index 0000000..4274a8d
 +    }
 +}
 +
++impl Dispatch<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1, ()> for State {
++    fn event(
++        _: &mut Self,
++        _: &zwp_pointer_constraints_v1::ZwpPointerConstraintsV1,
++        _: zwp_pointer_constraints_v1::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++    }
++}
++
++impl Dispatch<zwp_locked_pointer_v1::ZwpLockedPointerV1, ()> for State {
++    fn event(
++        state: &mut Self,
++        _: &zwp_locked_pointer_v1::ZwpLockedPointerV1,
++        event: zwp_locked_pointer_v1::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        match event {
++            zwp_locked_pointer_v1::Event::Locked => {
++                state.pointer_locked = true;
++            }
++            zwp_locked_pointer_v1::Event::Unlocked => {
++                state.pointer_locked = false;
++            }
++            _ => {}
++        }
++    }
++}
++
++impl Dispatch<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1, ()> for State {
++    fn event(
++        _: &mut Self,
++        _: &zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
++        _: zwp_relative_pointer_manager_v1::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++    }
++}
++
++impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for State {
++    fn event(
++        state: &mut Self,
++        _: &zwp_relative_pointer_v1::ZwpRelativePointerV1,
++        event: zwp_relative_pointer_v1::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event {
++            if state.pointer_locked || state.locked_pointer.is_some() {
++                state.send(Nav::RelMove(dx, dy));
++            }
++        }
++    }
++}
++
 +impl Dispatch<wl_pointer::WlPointer, ()> for State {
 +    fn event(
 +        state: &mut Self,
-+        _: &wl_pointer::WlPointer,
++        pointer: &wl_pointer::WlPointer,
 +        event: wl_pointer::Event,
 +        _: &(),
 +        _: &Connection,
@@ -866,18 +1035,31 @@ index 0000000..4274a8d
 +    ) {
 +        match event {
 +            wl_pointer::Event::Enter {
++                serial,
 +                surface_x,
 +                surface_y,
 +                ..
++            } => {
++                if state.locked_pointer.is_some() {
++                    // Hide local client cursor when locked so only the server cursor is visible.
++                    pointer.set_cursor(serial, None, 0, 0);
++                }
++                state.pointer_xy = (surface_x, surface_y);
++                if !state.pointer_locked && state.locked_pointer.is_none() {
++                    let (x, y) = state.norm(surface_x, surface_y);
++                    state.send(Nav::Move(x, y));
++                }
 +            }
-+            | wl_pointer::Event::Motion {
++            wl_pointer::Event::Motion {
 +                surface_x,
 +                surface_y,
 +                ..
 +            } => {
 +                state.pointer_xy = (surface_x, surface_y);
-+                let (x, y) = state.norm(surface_x, surface_y);
-+                state.send(Nav::Move(x, y));
++                if !state.pointer_locked && state.locked_pointer.is_none() {
++                    let (x, y) = state.norm(surface_x, surface_y);
++                    state.send(Nav::Move(x, y));
++                }
 +            }
 +            wl_pointer::Event::Button {
 +                button,
@@ -894,8 +1076,12 @@ index 0000000..4274a8d
 +                };
 +                if let (Some(bit), WEnum::Value(s)) = (bit, btn_state) {
 +                    let down = s == wl_pointer::ButtonState::Pressed;
-+                    let at = state.norm(state.pointer_xy.0, state.pointer_xy.1);
-+                    state.send(Nav::Button { bit, down, at });
++                    if state.pointer_locked || state.locked_pointer.is_some() {
++                        state.send(Nav::RelButton { bit, down });
++                    } else {
++                        let at = state.norm(state.pointer_xy.0, state.pointer_xy.1);
++                        state.send(Nav::Button { bit, down, at });
++                    }
 +                }
 +            }
 +            wl_pointer::Event::Axis { axis, value, .. } => {
@@ -927,7 +1113,7 @@ index 0000000..4274a8d
 +        event: wl_keyboard::Event,
 +        _: &(),
 +        _: &Connection,
-+        _: &QueueHandle<Self>,
++        qh: &QueueHandle<Self>,
 +    ) {
 +        if let wl_keyboard::Event::Key {
 +            key,
@@ -937,10 +1123,32 @@ index 0000000..4274a8d
 +        {
 +            if let WEnum::Value(s) = key_state {
 +                let down = s == wl_keyboard::KeyState::Pressed;
-+                state.send(Nav::EvdevKey {
-+                    code: key as u16,
-+                    down,
-+                });
++                let code = key as u16;
++                if code == 29 || code == 97 {
++                    state.held_ctrl = down;
++                } else if code == 56 || code == 100 {
++                    state.held_alt = down;
++                } else if code == 1 && down && state.held_ctrl && state.held_alt {
++                    // Ctrl+Alt+Esc: toggle pointer lock so the user can escape back to the client desktop.
++                    if let Some(lp) = state.locked_pointer.take() {
++                        lp.destroy();
++                        state.pointer_locked = false;
++                    } else if let (Some(pc), Some(surf), Some(ptr)) = (
++                        state.pointer_constraints.as_ref(),
++                        state.surface.as_ref(),
++                        state.pointer.as_ref(),
++                    ) {
++                        state.locked_pointer = Some(pc.lock_pointer(
++                            surf,
++                            ptr,
++                            None,
++                            zwp_pointer_constraints_v1::Lifetime::Persistent,
++                            qh,
++                            (),
++                        ));
++                    }
++                }
++                state.send(Nav::EvdevKey { code, down });
 +            }
 +        }
 +    }
@@ -1033,7 +1241,7 @@ index 1595d79..f37e84c 100644
      Spec {
          name: "Luch touch screen",
 diff --git a/luchd/src/mirror.rs b/luchd/src/mirror.rs
-index a427789..b7bc7d5 100644
+index a427789..ee926c4 100644
 --- a/luchd/src/mirror.rs
 +++ b/luchd/src/mirror.rs
 @@ -1536,7 +1536,7 @@ pub fn niri_virtual_available() -> bool {
@@ -1059,11 +1267,11 @@ index a427789..b7bc7d5 100644
          .map_err(e)?;
      let mut ropts: HashMap<&str, Value> = HashMap::new();
 -    ropts.insert("cursor-mode", Value::U32(1)); // embedded
-+    // 0 = hidden (avoids double cursor when client draws its own 0-ms pointer); set LUCH_SHOW_CURSOR=1 for embedded.
-+    let cursor_mode = if std::env::var("LUCH_SHOW_CURSOR").as_deref() == Ok("1") {
-+        1u32
-+    } else {
++    // 1 = embedded server cursor (needed when client uses pointer-lock/relative mouse); LUCH_HIDE_CURSOR=1 hides it.
++    let cursor_mode = if std::env::var("LUCH_HIDE_CURSOR").as_deref() == Ok("1") {
 +        0u32
++    } else {
++        1u32
 +    };
 +    ropts.insert("cursor-mode", Value::U32(cursor_mode));
      let stream_path: OwnedObjectPath = session
