@@ -1,7 +1,7 @@
-# Allow members of the `input` group to create virtual keyboard/mouse devices via /dev/uinput
+# Allow the logged-in user (via uaccess ACL) and members of `input` group to use /dev/uinput
 # Install:
 #   sudo cp 99-luch-uinput.rules /etc/udev/rules.d/
 #   sudo usermod -aG input "$USER"
 #   sudo modprobe uinput
 #   sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=uinput
-KERNEL=="uinput", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"
+KERNEL=="uinput", MODE="0660", GROUP="input", TAG+="uaccess", OPTIONS+="static_node=uinput"
