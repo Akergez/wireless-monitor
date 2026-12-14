@@ -1,0 +1,9 @@
+# External repositories cloned and built by ./build.sh
+/luch-linux/
+/luch-obs/
+/biri/
+
+# Build/runtime artifacts
+*.log
+*.pid
+.DS_Store

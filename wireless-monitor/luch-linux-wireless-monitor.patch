@@ -1,0 +1,194 @@
+diff --git a/luch-recv/src/control.rs b/luch-recv/src/control.rs
+index 7b63f2d..cc8f8d3 100644
+--- a/luch-recv/src/control.rs
++++ b/luch-recv/src/control.rs
+@@ -89,7 +89,7 @@ impl Receiver {
+             gate: Mutex::new(gate),
+             prompt,
+             allow_plain,
+-            caps: caps_of(&media.decoders(), &media.sound()),
++            caps: caps_of(&media.decoders(), &media.sound(), media.display()),
+             media,
+             current: Mutex::new(None),
+             conns: AtomicU64::new(0),
+@@ -154,8 +154,13 @@ impl Receiver {
+ }
+ 
+ /// The welcome's account of a computer with these decoders that plays `sound` (hw.audio, best first).
+-fn caps_of(dec: &[media::Decoder], sound: &[&str]) -> Welcome {
++fn caps_of(dec: &[media::Decoder], sound: &[&str], display: Option<(u32, u32, Option<u32>)>) -> Welcome {
+     let (video, bench) = media::announce(dec);
++    let (current, refresh) = match display {
++        Some((w, h, Some(hz))) => (Some(format!("{w}x{h}@{hz}")), Some(hz)),
++        Some((w, h, None)) => (Some(format!("{w}x{h}")), None),
++        None => (None, None),
++    };
+     Welcome {
+         // Every codec it decodes, on the processor too: a sender that has nothing better still gets a picture.
+         decoders: Some(dec.iter().map(|d| d.mime.to_string()).collect()),
+@@ -167,6 +172,8 @@ fn caps_of(dec: &[media::Decoder], sound: &[&str]) -> Welcome {
+             audio_red: Some(true),
+             display: Some(Display {
+                 kind: Some("desktop".into()),
++                current,
++                refresh,
+                 ..Default::default()
+             }),
+             ..Default::default()
+@@ -980,7 +987,7 @@ mod tests {
+                     id: "9e8d7c6b-5a49-4382-9170-6f5e4d3c2b1a".into(),
+                     name: "Linux Laptop".into(),
+                     input_sealed: secure.then_some(true),
+-                    ..caps_of(&dec, &sound)
++                    ..caps_of(&dec, &sound, None)
+                 };
+                 luch_proto::schema::assert_valid("welcome", &w.to_value());
+             }
+diff --git a/luch-recv/src/main.rs b/luch-recv/src/main.rs
+index 3a1b71a..5198ee0 100644
+--- a/luch-recv/src/main.rs
++++ b/luch-recv/src/main.rs
+@@ -23,6 +23,7 @@ options:
+   --name NAME        the name senders list (default: the host name)
+   --window WxH       the box the window opens within, at the stream's proportions (default 1280x800);
+                      `native` opens it at the stream's own size
++  --display WxH[@Hz] announce this monitor mode in hw.display (e.g. 2560x1440@240 for virtual displays)
+   --audio-buffer MS  the sound device's buffer (default 20)
+   --audio-wait MS    the most the sound waits for a slow network (default 30; more rides out longer Wi-Fi stalls
+                      whole, at that much more delay)
+@@ -123,6 +124,26 @@ fn main() {
+                     }
+                 }
+             }
++            "--display" => {
++                let v = value("WxH or WxH@Hz");
++                let (wh, hz) = match v.split_once('@') {
++                    Some((s, r)) => match r.parse::<u32>() {
++                        Ok(hz) if (24..=480).contains(&hz) => (s, Some(hz)),
++                        _ => {
++                            eprintln!("--display: refresh rate must be 24..=480 Hz, not {r}");
++                            std::process::exit(2)
++                        }
++                    },
++                    None => (v.as_str(), None),
++                };
++                match luch_proto::session::parse_size(wh) {
++                    Some((w, h)) => media.display = Some((w, h, hz)),
++                    None => {
++                        eprintln!("--display: WxH[@Hz] (e.g. 2560x1440@240), not {v}");
++                        std::process::exit(2)
++                    }
++                }
++            }
+             "--audio-wait" => {
+                 media.audio_wait_ms = match value("milliseconds").parse::<u32>() {
+                     Ok(ms) if ms <= 1000 => ms,
+diff --git a/luch-recv/src/media.rs b/luch-recv/src/media.rs
+index d9883a0..5686a92 100644
+--- a/luch-recv/src/media.rs
++++ b/luch-recv/src/media.rs
+@@ -107,6 +107,10 @@ pub trait Media: Send + Sync {
+     fn about(&self) -> About {
+         About::default()
+     }
++    /// Optional target display mode `(width, height, refresh_hz)` reported in `hw.display`.
++    fn display(&self) -> Option<(u32, u32, Option<u32>)> {
++        None
++    }
+     /// The picture of a `start` (`msg`) from `sender` (its name), in `codec`.
+     fn video(
+         &self,
+diff --git a/luch-recv/src/player.rs b/luch-recv/src/player.rs
+index 3da438a..157332f 100644
+--- a/luch-recv/src/player.rs
++++ b/luch-recv/src/player.rs
+@@ -36,6 +36,8 @@ pub struct Config {
+     pub prefer_pcm: bool,
+     /// Writes the sound played to this WAV file (dac.rs): what the speakers got, to be checked for crackle.
+     pub tap: Option<std::path::PathBuf>,
++    /// Target monitor mode `(width, height, refresh_hz)` announced in `hw.display` (for virtual monitors).
++    pub display: Option<(u32, u32, Option<u32>)>,
+ }
+ 
+ impl Default for Config {
+@@ -48,6 +50,7 @@ impl Default for Config {
+             audio_wait_ms: 30,
+             prefer_pcm: false,
+             tap: None,
++            display: None,
+         }
+     }
+ }
+@@ -287,6 +290,10 @@ impl Media for Gst {
+         sound_formats(plays_opus(), self.cfg.prefer_pcm)
+     }
+ 
++    fn display(&self) -> Option<(u32, u32, Option<u32>)> {
++        self.cfg.display
++    }
++
+     fn video(
+         &self,
+         codec: &str,
+diff --git a/luchd/src/mirror.rs b/luchd/src/mirror.rs
+index a427789..5e48bf3 100644
+--- a/luchd/src/mirror.rs
++++ b/luchd/src/mirror.rs
+@@ -1536,7 +1536,7 @@ pub fn niri_virtual_available() -> bool {
+             .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("niri-virtual").is_file()))
+ }
+ 
+-async fn niri_virtual(name: &str, (w, h): (u32, u32)) -> Result<NiriVirtual, String> {
++async fn niri_virtual(name: &str, (w, h): (u32, u32), fps: u32) -> Result<NiriVirtual, String> {
+     use std::collections::HashMap;
+     use zbus::zvariant::{OwnedObjectPath, Value};
+     let out = tokio::process::Command::new("niri-virtual")
+@@ -1550,7 +1550,7 @@ async fn niri_virtual(name: &str, (w, h): (u32, u32)) -> Result<NiriVirtual, Str
+             "--height",
+             &h.to_string(),
+             "--refresh-rate",
+-            &FPS.to_string(),
++            &fps.to_string(),
+         ])
+         .output()
+         .await
+@@ -5527,13 +5527,33 @@ pub async fn run(
+         None
+     };
+     let nv = if t.niri_virtual {
+-        Some(
+-            niri_virtual(
+-                &format!("LUCH-{}", t.address.to_string().replace(['.', ':'], "-")),
+-                (size.width, size.height),
++        use luch_proto::msg::Message as _;
++        let max_fps = std::env::var("LUCH_MAX_FPS")
++            .ok()
++            .and_then(|v| v.parse::<u32>().ok())
++            .filter(|&v| (30..=480).contains(&v))
++            .unwrap_or(FPS);
++        let recv_fps = luch_proto::msg::Welcome::read(&t.welcome)
++            .display()
++            .refresh
++            .unwrap_or(FPS)
++            .clamp(30, max_fps);
++        let id_tag: String = t
++            .id
++            .chars()
++            .filter(|c| c.is_ascii_alphanumeric())
++            .take(8)
++            .collect();
++        let vname = if id_tag.is_empty() {
++            format!("LUCH-{}", t.address.to_string().replace(['.', ':'], "-"))
++        } else {
++            format!(
++                "LUCH-{}-{}",
++                t.address.to_string().replace(['.', ':'], "-"),
++                id_tag
+             )
+-            .await?,
+-        )
++        };
++        Some(niri_virtual(&vname, (size.width, size.height), recv_fps).await?)
+     } else {
+         None
+     };

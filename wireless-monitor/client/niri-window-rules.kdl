@@ -1,0 +1,16 @@
+// Paste into ~/.config/niri/config.kdl on the CLIENT PC.
+// Replace "DP-1" (2K 240Hz) and "HDMI-A-1" (FHD 75Hz) with actual names from `niri msg outputs`.
+
+window-rule {
+    match app-id="^luch-recv-2k$"
+    match title="^luch-recv-2k$"
+    open-on-output "DP-1"
+    open-fullscreen true
+}
+
+window-rule {
+    match app-id="^luch-recv-fhd$"
+    match title="^luch-recv-fhd$"
+    open-on-output "HDMI-A-1"
+    open-fullscreen true
+}

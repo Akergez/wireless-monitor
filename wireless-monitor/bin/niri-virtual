@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Shim for luchd's `niri-virtual` hook.
+# Delegates to `biri` or `niri` (override with NIRI_VIRTUAL_BIN).
+# Automatically handles both `niri msg create-virtual-output ...`
+# and `niri msg action create-virtual-output ...`.
+set -euo pipefail
+
+BIN="${NIRI_VIRTUAL_BIN:-}"
+if [[ -z "$BIN" ]]; then
+    if command -v biri >/dev/null 2>&1; then
+        BIN="biri"
+    else
+        BIN="niri"
+    fi
+fi
+
+# Try direct syntax first (what luchd passes: `msg create-virtual-output ...`)
+if "$BIN" "$@" 2>/dev/null; then
+    exit 0
+fi
+
+# Fallback: insert `action` after `msg` for builds where virtual-output is an Action
+if [[ "${1:-}" == "msg" && "${2:-}" != "action" ]]; then
+    shift
+    exec "$BIN" msg action "$@"
+fi
+
+# Re-run to surface the real error message
+exec "$BIN" "$@"
