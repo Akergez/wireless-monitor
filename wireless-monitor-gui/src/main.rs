@@ -13,8 +13,8 @@ use backend::runtime::Runtime;
 use fiber::{
     ActiveColors, AppFrame, Banner, Choice, ChoiceEvent, ChoiceOption, ChoiceState, Collection,
     Command, Destination, Destinations, Empty, Env, InputMode, ListRow, Navigator, NavigatorState,
-    Notice, Page, Pill, Purpose, Route, Screen, SectionHeader, Surface, TextField, TextFieldState,
-    Toggle, Tone,
+    Notice, Page, Pill, Purpose, Route, Screen, SectionHeader, Signal, Surface, TextField,
+    TextFieldState, Toggle, Tone,
 };
 use gpui_adaptive_colors::{Color, Options};
 use gpui_kit::assets::IconName as Lucide;
@@ -45,6 +45,7 @@ struct AppShell {
     server_online: bool,
     server_error: Option<String>,
     receivers: Vec<ReceiverInfo>,
+    connecting_id: Option<String>,
     server_mic_enabled: bool,
     max_fps: u32,
     max_fps_choice: Entity<ChoiceState>,
@@ -106,6 +107,7 @@ impl AppShell {
             server_online: false,
             server_error: None,
             receivers: Vec::new(),
+            connecting_id: None,
             server_mic_enabled: false,
             max_fps: 60,
             max_fps_choice,
@@ -290,6 +292,15 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.connecting_id = Some(id.clone());
+        cx.notify();
+        Notice::new(if currently_mirroring {
+            format!("Отключаю {name}…")
+        } else {
+            format!("Подключаюсь к {name}…")
+        })
+        .push(window, cx);
+
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -302,6 +313,7 @@ impl AppShell {
                 })
                 .await;
             let _ = this.update_in(cx, |shell, window, cx| {
+                shell.connecting_id = None;
                 match res {
                     Ok(()) => {
                         let msg = if currently_mirroring {
@@ -452,7 +464,14 @@ impl AppShell {
                 pills.push(Pill::new(rec.model.clone(), cx.colors().accent));
             }
 
-            let btn_cmd = if mirroring {
+            let is_busy = self.connecting_id.as_deref() == Some(rec.id.as_str());
+            let btn_cmd = if is_busy {
+                Command::new(
+                    SharedString::from(format!("busy-{}", rec.id)),
+                    "Подключение…",
+                )
+                .disabled(true)
+            } else if mirroring {
                 Command::new(SharedString::from(format!("stop-{}", rec.id)), "Стоп")
                     .icon(Lucide::Square)
                     .destructive()
@@ -483,6 +502,10 @@ impl AppShell {
             .subtitle(format!("{}:{}", rec.addr, rec.port))
             .pills(pills)
             .trailing(btn_cmd.button(env, cx).small());
+
+            if is_busy {
+                row = row.signal(Some(Signal::Busy));
+            }
 
             if let Some(stats) = &rec.stats_summary {
                 row = row.supporting(stats.clone());

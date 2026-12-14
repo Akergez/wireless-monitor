@@ -90,6 +90,7 @@ cmd_start() {
         export XDG_CONFIG_HOME="$CFG_BASE/mon-2k"
         # shellcheck disable=SC2086
         exec -a luch-recv-2k "$LUCH_RECV_BIN" \
+            --allow \
             --name "$MON1_NAME" \
             --display "$MON1_MODE" \
             --window native \
@@ -105,6 +106,7 @@ cmd_start() {
         export XDG_CONFIG_HOME="$CFG_BASE/mon-fhd"
         export LUCH_RECV_AUDIO_SINK="fakesink"
         exec -a luch-recv-fhd "$LUCH_RECV_BIN" \
+            --allow \
             --name "$MON2_NAME" \
             --display "$MON2_MODE" \
             --window native

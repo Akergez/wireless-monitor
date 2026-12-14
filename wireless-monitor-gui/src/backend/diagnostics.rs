@@ -395,6 +395,46 @@ pub fn run_diagnostics() -> Vec<CheckItem> {
         });
     }
 
+    // 7b. Client: GStreamer video decoders (needed by luch-recv)
+    let has_parse = gst_list.contains("h264parse");
+    let has_hw_dec = gst_list.contains("vah264dec")
+        || gst_list.contains("nvh264dec")
+        || gst_list.contains("v4l2h264dec");
+    let has_sw_dec = gst_list.contains("avdec_h264")
+        || gst_list.contains("openh264dec")
+        || gst_list.contains("dav1ddec");
+    if has_parse && has_hw_dec {
+        items.push(CheckItem {
+            id: "cli-dec".into(),
+            group: CheckGroup::Client,
+            title: "Видеодекодеры GStreamer (GPU)".into(),
+            detail: "Найдены h264parse и аппаратный декодер (VA-API / NVDEC)".into(),
+            status: CheckStatus::Ok,
+            fix: None,
+        });
+    } else if has_parse && has_sw_dec {
+        items.push(CheckItem {
+            id: "cli-dec".into(),
+            group: CheckGroup::Client,
+            title: "Видеодекодеры GStreamer (CPU)".into(),
+            detail: "Найдены программные декодеры (openh264/avdec/dav1d)".into(),
+            status: CheckStatus::Warn,
+            fix: None,
+        });
+    } else {
+        items.push(CheckItem {
+            id: "cli-dec".into(),
+            group: CheckGroup::Client,
+            title: "Видеодекодеры GStreamer".into(),
+            detail: "Не найдены плагины декодирования (h264parse / va / nvcodec / libav) — видео не откроется".into(),
+            status: CheckStatus::Error,
+            fix: Some(
+                "Fedora: sudo dnf install -y gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-libav | Arch: sudo pacman -S gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav"
+                    .into(),
+            ),
+        });
+    }
+
     // 8. Client: PipeWire RTP sink (mic sender)
     if pipewire_module_exists("libpipewire-module-rtp-sink.so") {
         items.push(CheckItem {

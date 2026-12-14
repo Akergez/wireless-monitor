@@ -43,10 +43,23 @@ impl Runtime {
             return Ok(());
         }
         let bin = find_binary("luchd").ok_or("luchd не найден — соберите через ./build.sh server")?;
+        let log_path = Self::state_dir().join("luchd.log");
+        let log_file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .ok();
         let mut cmd = Command::new(&bin);
-        cmd.env("LUCH_MAX_FPS", max_fps.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        cmd.env("LUCH_MAX_FPS", max_fps.to_string());
+        if let Some(f) = log_file {
+            if let Ok(f2) = f.try_clone() {
+                cmd.stdout(Stdio::from(f)).stderr(Stdio::from(f2));
+            } else {
+                cmd.stdout(Stdio::null()).stderr(Stdio::from(f));
+            }
+        } else {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
         // Ensure niri-virtual shim is in PATH if present next to workspace.
         if let Some(nv) = find_binary("niri-virtual")
             && let Some(dir) = nv.parent()
@@ -143,6 +156,7 @@ context.modules = [
             let mut cmd = Command::new(&bin);
             cmd.env("XDG_CONFIG_HOME", &cfg_dir)
                 .args([
+                    "--allow",
                     "--name",
                     &mon.receiver_name(),
                     "--display",
