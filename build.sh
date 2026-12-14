@@ -73,7 +73,8 @@ clone_and_patch_luch() {
     if git -C "$LUCH_DIR" apply --reverse --check "$PATCH_FILE" 2>/dev/null; then
         echo "[build] Patch already applied to luch-linux."
     else
-        echo "[build] Applying $PATCH_FILE ..."
+        echo "[build] Resetting luch-linux working tree and applying $PATCH_FILE ..."
+        git -C "$LUCH_DIR" checkout -- .
         git -C "$LUCH_DIR" apply "$PATCH_FILE"
     fi
 }
