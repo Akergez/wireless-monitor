@@ -75,6 +75,7 @@ clone_and_patch_luch() {
     else
         echo "[build] Resetting luch-linux working tree and applying $PATCH_FILE ..."
         git -C "$LUCH_DIR" checkout -- .
+        git -C "$LUCH_DIR" clean -fd luch-recv/src/wayland_host.rs 2>/dev/null || true
         git -C "$LUCH_DIR" apply "$PATCH_FILE"
     fi
 }

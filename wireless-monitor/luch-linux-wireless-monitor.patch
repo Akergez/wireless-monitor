@@ -1,3 +1,38 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index d970505..4f6ec03 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2789,6 +2789,8 @@ dependencies = [
+  "tokio",
+  "tokio-rustls",
+  "uuid",
++ "wayland-client",
++ "wayland-protocols",
+  "zbus 5.19.0",
+ ]
+ 
+diff --git a/luch-recv/Cargo.toml b/luch-recv/Cargo.toml
+index 694ae55..4f0a531 100644
+--- a/luch-recv/Cargo.toml
++++ b/luch-recv/Cargo.toml
+@@ -16,6 +16,8 @@ gstreamer = { version = "0.25.4", optional = true }
+ gstreamer-app = { version = "0.25.2", features = ["v1_24"], optional = true }
+ # The window's keys, mouse and touch (navigation events), for controlling the shown computer.
+ gstreamer-video = { version = "0.25.4", features = ["v1_22"], optional = true }
++wayland-client = { version = "0.31", features = ["system"], optional = true }
++wayland-protocols = { version = "0.32", features = ["client", "unstable"], optional = true }
+ socket2 = { version = "0.6.5", features = ["all"] }
+ # The TLS port and pairing (PROTOCOL.md 3a): the same TLS stack as luchd.
+ tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+@@ -29,7 +31,7 @@ futures-util = { version = "0.3", optional = true }
+ # Avahi (D-Bus). Without them the crate is the receiver's network side alone, for a program that shows the picture
+ # its own way (`media::Media`: an OBS source); `testing` adds a sender for its tests.
+ default = ["gst", "desktop"]
+-gst = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
++gst = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video", "dep:wayland-client", "dep:wayland-protocols"]
+ desktop = ["dep:zbus", "dep:futures-util"]
+ testing = []
+ 
 diff --git a/luch-recv/src/control.rs b/luch-recv/src/control.rs
 index 7b63f2d..cc8f8d3 100644
 --- a/luch-recv/src/control.rs
@@ -44,6 +79,75 @@ index 7b63f2d..cc8f8d3 100644
                  };
                  luch_proto::schema::assert_valid("welcome", &w.to_value());
              }
+diff --git a/luch-recv/src/input.rs b/luch-recv/src/input.rs
+index e9593cf..409ac30 100644
+--- a/luch-recv/src/input.rs
++++ b/luch-recv/src/input.rs
+@@ -62,6 +62,11 @@ pub enum Nav {
+         name: String,
+         down: bool,
+     },
++    /// A raw Linux evdev keycode (from Wayland wl_keyboard, layout-independent).
++    EvdevKey {
++        code: u16,
++        down: bool,
++    },
+     /// `at` None: lifted.
+     Touch {
+         id: u32,
+@@ -382,6 +387,21 @@ impl State {
+                 self.next_event = self.next_event.wrapping_add(1);
+                 "keyboard"
+             }
++            Nav::EvdevKey { code, down } => {
++                self.keys_used = true;
++                let code = *code;
++                if *down == self.held.contains(&code) {
++                    return "keyboard";
++                }
++                if *down {
++                    self.held.insert(code);
++                } else {
++                    self.held.remove(&code);
++                }
++                self.events.push_back((self.next_event, code, *down, now));
++                self.next_event = self.next_event.wrapping_add(1);
++                "keyboard"
++            }
+             Nav::Touch { id, at, pressure } => {
+                 let t = self.touches.get_or_insert_with(BTreeMap::new);
+                 match at {
+@@ -489,10 +509,15 @@ pub fn run(
+             Ok(n) => {
+                 last_nav = now;
+                 // Ctrl+Alt+Esc: let go, or take control back. Not passed on.
+-                if let Nav::Key { name, down: true } = &n {
++                let is_esc_down = match &n {
++                    Nav::Key { name, down: true } => evdev_key(name) == Some(KEY_ESC),
++                    Nav::EvdevKey { code, down: true } => *code == KEY_ESC,
++                    _ => false,
++                };
++                if is_esc_down {
+                     let ctrl = st.held.contains(&KEY_LEFTCTRL) || st.held.contains(&KEY_RIGHTCTRL);
+                     let alt = st.held.contains(&KEY_LEFTALT) || st.held.contains(&KEY_RIGHTALT);
+-                    if ctrl && alt && evdev_key(name) == Some(KEY_ESC) {
++                    if ctrl && alt {
+                         st.paused = !st.paused;
+                         st.release(now);
+                         changed = true;
+diff --git a/luch-recv/src/lib.rs b/luch-recv/src/lib.rs
+index 14be154..dd62850 100644
+--- a/luch-recv/src/lib.rs
++++ b/luch-recv/src/lib.rs
+@@ -12,6 +12,8 @@ pub mod no_picture;
+ pub mod opus;
+ #[cfg(feature = "gst")]
+ pub mod player;
++#[cfg(feature = "gst")]
++pub mod wayland_host;
+ pub mod playout;
+ pub mod session;
+ #[cfg(any(test, feature = "testing"))]
 diff --git a/luch-recv/src/main.rs b/luch-recv/src/main.rs
 index 3a1b71a..5198ee0 100644
 --- a/luch-recv/src/main.rs
@@ -99,7 +203,7 @@ index d9883a0..5686a92 100644
      fn video(
          &self,
 diff --git a/luch-recv/src/player.rs b/luch-recv/src/player.rs
-index 3da438a..157332f 100644
+index 3da438a..8f0f6d6 100644
 --- a/luch-recv/src/player.rs
 +++ b/luch-recv/src/player.rs
 @@ -36,6 +36,8 @@ pub struct Config {
@@ -119,7 +223,96 @@ index 3da438a..157332f 100644
          }
      }
  }
-@@ -287,6 +290,10 @@ impl Media for Gst {
+@@ -111,6 +114,7 @@ pub struct Video {
+     src: gst_app::AppSrc,
+     pub shown: Arc<Shown>,
+     codec: &'static str,
++    wayland: Option<Arc<crate::wayland_host::WaylandHost>>,
+ }
+ 
+ impl Video {
+@@ -134,15 +138,51 @@ impl Video {
+         } else {
+             ""
+         };
++        let want_wayland = cfg.video_sink == "autovideosink"
++            && std::env::var_os("WAYLAND_DISPLAY").is_some()
++            && std::env::var("LUCH_RECV_NATIVE_WAYLAND").as_deref() != Ok("0")
++            && gst::ElementFactory::find("waylandsink").is_some();
++        let wayland = if want_wayland {
++            let init_sz = cfg
++                .display
++                .map(|(w, h, _)| (w as i32, h as i32))
++                .or_else(|| cfg.window.map(|(w, h)| (w as i32, h as i32)))
++                .unwrap_or((1280, 720));
++            let app_id = std::env::args()
++                .next()
++                .and_then(|s| {
++                    std::path::Path::new(&s)
++                        .file_name()
++                        .map(|n| n.to_string_lossy().into_owned())
++                })
++                .unwrap_or_else(|| "luch-recv".into());
++            match crate::wayland_host::WaylandHost::open(&app_id, &app_id, init_sz) {
++                Ok(h) => Some(Arc::new(h)),
++                Err(e) => {
++                    eprintln!("[luch-recv] native Wayland host unavailable ({e}); falling back to autovideosink");
++                    None
++                }
++            }
++        } else {
++            None
++        };
++        let effective_sink = if wayland.is_some() {
++            "waylandsink"
++        } else {
++            cfg.video_sink.as_str()
++        };
+         // The decoder is named, not left to decodebin: a hardware one wins over a software one of a higher rank
+         // (dav1d's is above the VA-API AV1 decoder's).
+         let desc = format!(
+             "appsrc name=src is-live=true format=time do-timestamp=true block=false max-bytes=0 max-buffers=8 \
+              leaky-type=downstream ! {parse} ! {name} name=dec ! videoconvert ! {fit_to}{sink} name=sink sync=false",
+             name = dec.name,
+-            sink = cfg.video_sink
++            sink = effective_sink
+         );
+         let (pipeline, src) = launch(&desc)?;
++        if let Some(host) = &wayland {
++            host.attach_to_pipeline(&pipeline);
++        }
+         src.set_caps(Some(
+             &gst::Caps::from_str(&caps).map_err(|e| e.to_string())?,
+         ));
+@@ -190,6 +230,7 @@ impl Video {
+             src,
+             shown,
+             codec: CODECS.iter().find(|c| c.0 == codec).map_or("", |c| c.0),
++            wayland,
+         })
+     }
+ 
+@@ -205,12 +246,19 @@ impl Video {
+     }
+ 
+     pub fn error(&self) -> Option<(String, bool)> {
++        if self.wayland.as_ref().is_some_and(|w| w.is_closed()) {
++            return Some(("window closed".into(), true));
++        }
+         bus_error(&self.pipeline)
+     }
+ 
+     /// What the window sees (keys, mouse, touch), as fractions of the picture: navigation events going up from
+     /// the sink, read where they reach the decoder, which has the picture's own size.
+     pub fn navigation(&self, tx: std::sync::mpsc::Sender<crate::input::Nav>) {
++        if let Some(host) = &self.wayland {
++            host.set_nav(tx);
++            return;
++        }
+         let Some(pad) = self
+             .pipeline
+             .by_name("dec")
+@@ -287,6 +335,10 @@ impl Media for Gst {
          sound_formats(plays_opus(), self.cfg.prefer_pcm)
      }
  
@@ -130,6 +323,537 @@ index 3da438a..157332f 100644
      fn video(
          &self,
          codec: &str,
+diff --git a/luch-recv/src/wayland_host.rs b/luch-recv/src/wayland_host.rs
+new file mode 100644
+index 0000000..a032392
+--- /dev/null
++++ b/luch-recv/src/wayland_host.rs
+@@ -0,0 +1,525 @@
++//! Native Wayland window host for `luch-recv` (`waylandsink` + `VideoOverlay`).
++//!
++//! Owns the `wl_surface` / `xdg_toplevel` so it can:
++//! 1. Request `zwp_keyboard_shortcuts_inhibit_manager_v1` — `niri` then forwards `Super+...`,
++//!    `Alt+Tab` and workspace shortcuts straight to the server (and `Mod+Escape` toggles it).
++//! 2. Forward raw Linux evdev keycodes (`wl_keyboard`) and pointer events (`wl_pointer`)
++//!    directly to `crate::input::Nav` regardless of keyboard layout.
++
++use std::ffi::c_void;
++use std::os::fd::{AsFd, AsRawFd};
++use std::sync::{
++    atomic::{AtomicBool, Ordering},
++    mpsc::Sender,
++    Arc, Mutex,
++};
++use std::thread::JoinHandle;
++
++use gstreamer as gst;
++use gstreamer::glib::translate::{FromGlibPtrNone, ToGlibPtr, ToGlibPtrMut};
++use gstreamer::prelude::*;
++use gstreamer_video as gst_video;
++use gstreamer_video::prelude::*;
++use wayland_client::protocol::{
++    wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface,
++};
++use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
++use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
++    zwp_keyboard_shortcuts_inhibit_manager_v1, zwp_keyboard_shortcuts_inhibitor_v1,
++};
++use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
++
++use crate::input::Nav;
++
++pub struct WaylandHost {
++    display_ptr: usize,
++    surface_ptr: usize,
++    shared: Arc<Shared>,
++    stop: Arc<AtomicBool>,
++    thread: Option<JoinHandle<()>>,
++}
++
++struct Shared {
++    size: Mutex<(i32, i32)>,
++    nav: Mutex<Option<Sender<Nav>>>,
++    overlay: Mutex<Option<gst_video::VideoOverlay>>,
++    closed: AtomicBool,
++}
++
++struct State {
++    compositor: Option<wl_compositor::WlCompositor>,
++    wm_base: Option<xdg_wm_base::XdgWmBase>,
++    seat: Option<wl_seat::WlSeat>,
++    inhibit_mgr: Option<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1>,
++    _inhibitor: Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1>,
++    surface: Option<wl_surface::WlSurface>,
++    _xdg_surface: Option<xdg_surface::XdgSurface>,
++    _toplevel: Option<xdg_toplevel::XdgToplevel>,
++    _pointer: Option<wl_pointer::WlPointer>,
++    _keyboard: Option<wl_keyboard::WlKeyboard>,
++    pointer_xy: (f64, f64),
++    pending_size: (i32, i32),
++    shared: Arc<Shared>,
++}
++
++impl WaylandHost {
++    pub fn open(title: &str, app_id: &str, initial_size: (i32, i32)) -> Result<Self, String> {
++        let conn = Connection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
++        let mut queue = conn.new_event_queue::<State>();
++        let qh = queue.handle();
++
++        let shared = Arc::new(Shared {
++            size: Mutex::new(initial_size),
++            nav: Mutex::new(None),
++            overlay: Mutex::new(None),
++            closed: AtomicBool::new(false),
++        });
++
++        let mut state = State {
++            compositor: None,
++            wm_base: None,
++            seat: None,
++            inhibit_mgr: None,
++            _inhibitor: None,
++            surface: None,
++            _xdg_surface: None,
++            _toplevel: None,
++            _pointer: None,
++            _keyboard: None,
++            pointer_xy: (0.0, 0.0),
++            pending_size: initial_size,
++            shared: shared.clone(),
++        };
++
++        let display = conn.display();
++        display.get_registry(&qh, ());
++        queue
++            .roundtrip(&mut state)
++            .map_err(|e| format!("wayland roundtrip 1: {e}"))?;
++
++        let compositor = state
++            .compositor
++            .as_ref()
++            .ok_or("wayland: no wl_compositor")?;
++        let wm_base = state.wm_base.as_ref().ok_or("wayland: no xdg_wm_base")?;
++
++        let surface = compositor.create_surface(&qh, ());
++        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
++        let toplevel = xdg_surface.get_toplevel(&qh, ());
++        toplevel.set_title(title.to_string());
++        toplevel.set_app_id(app_id.to_string());
++        surface.commit();
++
++        if let Some(seat) = state.seat.as_ref() {
++            state._pointer = Some(seat.get_pointer(&qh, ()));
++            state._keyboard = Some(seat.get_keyboard(&qh, ()));
++            if let Some(mgr) = state.inhibit_mgr.as_ref() {
++                state._inhibitor = Some(mgr.inhibit_shortcuts(&surface, seat, &qh, ()));
++                eprintln!("[luch-recv] requested Wayland keyboard-shortcuts-inhibit");
++            }
++        }
++
++        let display_ptr = conn.backend().display_ptr() as usize;
++        let surface_ptr = surface.id().as_ptr() as usize;
++
++        state.surface = Some(surface);
++        state._xdg_surface = Some(xdg_surface);
++        state._toplevel = Some(toplevel);
++
++        queue
++            .roundtrip(&mut state)
++            .map_err(|e| format!("wayland roundtrip 2: {e}"))?;
++
++        let stop = Arc::new(AtomicBool::new(false));
++        let stop_bg = stop.clone();
++        let thread = std::thread::Builder::new()
++            .name("luch-recv-wayland".into())
++            .spawn(move || {
++                let fd = conn.as_fd().as_raw_fd();
++                while !stop_bg.load(Ordering::Relaxed) && !state.shared.closed.load(Ordering::Relaxed)
++                {
++                    let _ = queue.dispatch_pending(&mut state);
++                    let _ = conn.flush();
++                    if let Some(guard) = queue.prepare_read() {
++                        let mut pfd = libc::pollfd {
++                            fd,
++                            events: libc::POLLIN,
++                            revents: 0,
++                        };
++                        let rc = unsafe { libc::poll(&mut pfd, 1, 25) };
++                        if rc > 0 {
++                            if guard.read().is_err() {
++                                break;
++                            }
++                        } else {
++                            drop(guard);
++                        }
++                    }
++                }
++            })
++            .map_err(|e| format!("wayland thread: {e}"))?;
++
++        Ok(WaylandHost {
++            display_ptr,
++            surface_ptr,
++            shared,
++            stop,
++            thread: Some(thread),
++        })
++    }
++
++    pub fn display_ptr(&self) -> *mut c_void {
++        self.display_ptr as *mut c_void
++    }
++
++    pub fn surface_ptr(&self) -> usize {
++        self.surface_ptr
++    }
++
++    pub fn size(&self) -> (i32, i32) {
++        *self.shared.size.lock().unwrap()
++    }
++
++    pub fn set_nav(&self, tx: Sender<Nav>) {
++        *self.shared.nav.lock().unwrap() = Some(tx);
++    }
++
++    pub fn set_overlay(&self, overlay: gst_video::VideoOverlay) {
++        let (w, h) = self.size();
++        let _ = overlay.set_render_rectangle(0, 0, w.max(1), h.max(1));
++        *self.shared.overlay.lock().unwrap() = Some(overlay);
++    }
++
++    pub fn is_closed(&self) -> bool {
++        self.shared.closed.load(Ordering::Relaxed)
++    }
++
++    /// Attach GStreamer bus sync handler to pass our `wl_display` and `wl_surface` to `waylandsink`.
++    pub fn attach_to_pipeline(self: &Arc<Self>, pipeline: &gst::Pipeline) {
++        let Some(bus) = pipeline.bus() else {
++            return;
++        };
++        let host = self.clone();
++        bus.set_sync_handler(move |_, msg| {
++            match msg.view() {
++                gst::MessageView::NeedContext(nc) => {
++                    if nc.context_type() == "GstWaylandDisplayHandleContextType" {
++                        if let Some(el) = msg
++                            .src()
++                            .and_then(|s| s.downcast_ref::<gst::Element>().cloned())
++                        {
++                            let mut ctx = gst::Context::new("GstWaylandDisplayHandleContextType", true);
++                            {
++                                let s = ctx.get_mut().unwrap().structure_mut();
++                                // GStreamer waylandsink expects a gpointer ("handle") carrying `wl_display*`.
++                                unsafe {
++                                    let ptr = host.display_ptr();
++                                    let mut val =
++                                        gst::glib::Value::from_type(gst::glib::Type::POINTER);
++                                    gst::glib::gobject_ffi::g_value_set_pointer(
++                                        val.to_glib_none_mut().0,
++                                        ptr,
++                                    );
++                                    let sval =
++                                        gst::glib::SendValue::from_glib_none(val.to_glib_none().0);
++                                    s.set_value("handle", sval);
++                                }
++                            }
++                            el.set_context(&ctx);
++                        }
++                    }
++                }
++                gst::MessageView::Element(_) => {
++                    if gst_video::is_video_overlay_prepare_window_handle_message(msg) {
++                        if let Some(overlay) = msg
++                            .src()
++                            .and_then(|s| s.clone().dynamic_cast::<gst_video::VideoOverlay>().ok())
++                        {
++                            unsafe {
++                                overlay.set_window_handle(host.surface_ptr());
++                            }
++                            host.set_overlay(overlay);
++                        }
++                    }
++                }
++                _ => {}
++            }
++            gst::BusSyncReply::Pass
++        });
++    }
++}
++
++impl Drop for WaylandHost {
++    fn drop(&mut self) {
++        self.stop.store(true, Ordering::Relaxed);
++        if let Some(t) = self.thread.take() {
++            let _ = t.join();
++        }
++    }
++}
++
++impl State {
++    fn norm(&self, x: f64, y: f64) -> (f64, f64) {
++        let (w, h) = *self.shared.size.lock().unwrap();
++        (
++            (x / (w.max(1) as f64)).clamp(0.0, 1.0),
++            (y / (h.max(1) as f64)).clamp(0.0, 1.0),
++        )
++    }
++
++    fn send(&self, nav: Nav) {
++        if let Some(tx) = self.shared.nav.lock().unwrap().as_ref() {
++            let _ = tx.send(nav);
++        }
++    }
++}
++
++impl Dispatch<wl_registry::WlRegistry, ()> for State {
++    fn event(
++        state: &mut Self,
++        registry: &wl_registry::WlRegistry,
++        event: wl_registry::Event,
++        _: &(),
++        _: &Connection,
++        qh: &QueueHandle<Self>,
++    ) {
++        if let wl_registry::Event::Global {
++            name,
++            interface,
++            version,
++        } = event
++        {
++            match interface.as_str() {
++                "wl_compositor" => {
++                    state.compositor = Some(registry.bind(name, version.min(4), qh, ()));
++                }
++                "xdg_wm_base" => {
++                    state.wm_base = Some(registry.bind(name, version.min(2), qh, ()));
++                }
++                "wl_seat" if state.seat.is_none() => {
++                    state.seat = Some(registry.bind(name, version.min(5), qh, ()));
++                }
++                "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
++                    state.inhibit_mgr = Some(registry.bind(name, version.min(1), qh, ()));
++                }
++                _ => {}
++            }
++        }
++    }
++}
++
++impl Dispatch<wl_compositor::WlCompositor, ()> for State {
++    fn event(
++        _: &mut Self,
++        _: &wl_compositor::WlCompositor,
++        _: wl_compositor::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++    }
++}
++
++impl Dispatch<wl_surface::WlSurface, ()> for State {
++    fn event(
++        _: &mut Self,
++        _: &wl_surface::WlSurface,
++        _: wl_surface::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++    }
++}
++
++impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State {
++    fn event(
++        _: &mut Self,
++        wm_base: &xdg_wm_base::XdgWmBase,
++        event: xdg_wm_base::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        if let xdg_wm_base::Event::Ping { serial } = event {
++            wm_base.pong(serial);
++        }
++    }
++}
++
++impl Dispatch<xdg_surface::XdgSurface, ()> for State {
++    fn event(
++        state: &mut Self,
++        xdg_surface: &xdg_surface::XdgSurface,
++        event: xdg_surface::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        if let xdg_surface::Event::Configure { serial } = event {
++            xdg_surface.ack_configure(serial);
++            let (w, h) = state.pending_size;
++            if w > 0 && h > 0 {
++                *state.shared.size.lock().unwrap() = (w, h);
++                if let Some(overlay) = state.shared.overlay.lock().unwrap().as_ref() {
++                    let _ = overlay.set_render_rectangle(0, 0, w, h);
++                }
++            }
++            if let Some(surface) = state.surface.as_ref() {
++                surface.commit();
++            }
++        }
++    }
++}
++
++impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
++    fn event(
++        state: &mut Self,
++        _: &xdg_toplevel::XdgToplevel,
++        event: xdg_toplevel::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        match event {
++            xdg_toplevel::Event::Configure { width, height, .. } => {
++                if width > 0 && height > 0 {
++                    state.pending_size = (width, height);
++                }
++            }
++            xdg_toplevel::Event::Close => {
++                state.shared.closed.store(true, Ordering::Relaxed);
++            }
++            _ => {}
++        }
++    }
++}
++
++impl Dispatch<wl_seat::WlSeat, ()> for State {
++    fn event(
++        _: &mut Self,
++        _: &wl_seat::WlSeat,
++        _: wl_seat::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++    }
++}
++
++impl Dispatch<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1, ()>
++    for State
++{
++    fn event(
++        _: &mut Self,
++        _: &zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
++        _: zwp_keyboard_shortcuts_inhibit_manager_v1::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++    }
++}
++
++impl Dispatch<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1, ()> for State {
++    fn event(
++        _: &mut Self,
++        _: &zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1,
++        _: zwp_keyboard_shortcuts_inhibitor_v1::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++    }
++}
++
++impl Dispatch<wl_pointer::WlPointer, ()> for State {
++    fn event(
++        state: &mut Self,
++        _: &wl_pointer::WlPointer,
++        event: wl_pointer::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        match event {
++            wl_pointer::Event::Enter {
++                surface_x,
++                surface_y,
++                ..
++            }
++            | wl_pointer::Event::Motion {
++                surface_x,
++                surface_y,
++                ..
++            } => {
++                state.pointer_xy = (surface_x, surface_y);
++                let (x, y) = state.norm(surface_x, surface_y);
++                state.send(Nav::Move(x, y));
++            }
++            wl_pointer::Event::Button {
++                button,
++                state: btn_state,
++                ..
++            } => {
++                let bit = match button {
++                    0x110 => Some(0), // BTN_LEFT
++                    0x111 => Some(1), // BTN_RIGHT
++                    0x112 => Some(2), // BTN_MIDDLE
++                    0x113 => Some(3), // BTN_SIDE
++                    0x114 => Some(4), // BTN_EXTRA
++                    _ => None,
++                };
++                if let (Some(bit), WEnum::Value(s)) = (bit, btn_state) {
++                    let down = s == wl_pointer::ButtonState::Pressed;
++                    let at = state.norm(state.pointer_xy.0, state.pointer_xy.1);
++                    state.send(Nav::Button { bit, down, at });
++                }
++            }
++            wl_pointer::Event::Axis { axis, value, .. } => {
++                if let WEnum::Value(a) = axis {
++                    // Wayland positive vertical axis is down; GStreamer/Nav positive dy is up.
++                    let notches = value / 15.0;
++                    match a {
++                        wl_pointer::Axis::VerticalScroll => state.send(Nav::Scroll {
++                            dx: 0.0,
++                            dy: -notches,
++                        }),
++                        wl_pointer::Axis::HorizontalScroll => state.send(Nav::Scroll {
++                            dx: notches,
++                            dy: 0.0,
++                        }),
++                        _ => {}
++                    }
++                }
++            }
++            _ => {}
++        }
++    }
++}
++
++impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
++    fn event(
++        state: &mut Self,
++        _: &wl_keyboard::WlKeyboard,
++        event: wl_keyboard::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        if let wl_keyboard::Event::Key {
++            key,
++            state: key_state,
++            ..
++        } = event
++        {
++            if let WEnum::Value(s) = key_state {
++                let down = s == wl_keyboard::KeyState::Pressed;
++                state.send(Nav::EvdevKey {
++                    code: key as u16,
++                    down,
++                });
++            }
++        }
++    }
++}
 diff --git a/luchd/src/discovery.rs b/luchd/src/discovery.rs
 index 5476ddc..e657c80 100644
 --- a/luchd/src/discovery.rs
@@ -218,7 +942,7 @@ index 1595d79..f37e84c 100644
      Spec {
          name: "Luch touch screen",
 diff --git a/luchd/src/mirror.rs b/luchd/src/mirror.rs
-index a427789..5e48bf3 100644
+index a427789..b7bc7d5 100644
 --- a/luchd/src/mirror.rs
 +++ b/luchd/src/mirror.rs
 @@ -1536,7 +1536,7 @@ pub fn niri_virtual_available() -> bool {
@@ -239,7 +963,22 @@ index a427789..5e48bf3 100644
          ])
          .output()
          .await
-@@ -5527,13 +5527,33 @@ pub async fn run(
+@@ -1575,7 +1575,13 @@ async fn niri_virtual(name: &str, (w, h): (u32, u32)) -> Result<NiriVirtual, Str
+         .await
+         .map_err(e)?;
+     let mut ropts: HashMap<&str, Value> = HashMap::new();
+-    ropts.insert("cursor-mode", Value::U32(1)); // embedded
++    // 0 = hidden (avoids double cursor when client draws its own 0-ms pointer); set LUCH_SHOW_CURSOR=1 for embedded.
++    let cursor_mode = if std::env::var("LUCH_SHOW_CURSOR").as_deref() == Ok("1") {
++        1u32
++    } else {
++        0u32
++    };
++    ropts.insert("cursor-mode", Value::U32(cursor_mode));
+     let stream_path: OwnedObjectPath = session
+         .call("RecordMonitor", &(name, ropts))
+         .await
+@@ -5527,13 +5533,33 @@ pub async fn run(
          None
      };
      let nv = if t.niri_virtual {
