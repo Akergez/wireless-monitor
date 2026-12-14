@@ -203,7 +203,7 @@ index d9883a0..5686a92 100644
      fn video(
          &self,
 diff --git a/luch-recv/src/player.rs b/luch-recv/src/player.rs
-index 3da438a..8f0f6d6 100644
+index 3da438a..3e75e9f 100644
 --- a/luch-recv/src/player.rs
 +++ b/luch-recv/src/player.rs
 @@ -36,6 +36,8 @@ pub struct Config {
@@ -292,7 +292,7 @@ index 3da438a..8f0f6d6 100644
          })
      }
  
-@@ -205,12 +246,19 @@ impl Video {
+@@ -205,12 +246,18 @@ impl Video {
      }
  
      pub fn error(&self) -> Option<(String, bool)> {
@@ -306,13 +306,12 @@ index 3da438a..8f0f6d6 100644
      /// the sink, read where they reach the decoder, which has the picture's own size.
      pub fn navigation(&self, tx: std::sync::mpsc::Sender<crate::input::Nav>) {
 +        if let Some(host) = &self.wayland {
-+            host.set_nav(tx);
-+            return;
++            host.set_nav(tx.clone());
 +        }
          let Some(pad) = self
              .pipeline
              .by_name("dec")
-@@ -287,6 +335,10 @@ impl Media for Gst {
+@@ -287,6 +334,10 @@ impl Media for Gst {
          sound_formats(plays_opus(), self.cfg.prefer_pcm)
      }
  
@@ -325,10 +324,10 @@ index 3da438a..8f0f6d6 100644
          codec: &str,
 diff --git a/luch-recv/src/wayland_host.rs b/luch-recv/src/wayland_host.rs
 new file mode 100644
-index 0000000..dad23a9
+index 0000000..4274a8d
 --- /dev/null
 +++ b/luch-recv/src/wayland_host.rs
-@@ -0,0 +1,616 @@
+@@ -0,0 +1,617 @@
 +//! Native Wayland window host for `luch-recv` (`waylandsink` + `VideoOverlay`).
 +//!
 +//! Owns the `wl_surface` / `xdg_toplevel` so it can:
@@ -448,6 +447,7 @@ index 0000000..dad23a9
 +        let toplevel = xdg_surface.get_toplevel(&qh, ());
 +        toplevel.set_title(title.to_string());
 +        toplevel.set_app_id(app_id.to_string());
++        toplevel.set_fullscreen(None);
 +        surface.commit();
 +
 +        if let Some(seat) = state.seat.as_ref() {
