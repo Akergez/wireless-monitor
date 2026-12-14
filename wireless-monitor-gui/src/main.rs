@@ -574,8 +574,17 @@ impl AppShell {
             } else {
                 pills.push(Pill::new("Готов", cx.colors().text.opacity(0.6)));
             }
+            if !rec.virtual_output.is_empty() {
+                pills.push(Pill::new(
+                    rec.virtual_output.clone(),
+                    cx.colors().accent,
+                ));
+            }
             if !rec.model.is_empty() {
-                pills.push(Pill::new(rec.model.clone(), cx.colors().accent));
+                pills.push(Pill::new(
+                    rec.model.clone(),
+                    cx.colors().text.opacity(0.55),
+                ));
             }
 
             let is_busy = self.connecting_id.as_deref() == Some(rec.id.as_str());
@@ -652,10 +661,24 @@ impl AppShell {
 
         let mic_entity = this.clone();
         let add_entity = this.clone();
+        let copy_niri_entity = this.clone();
         let add_btn = Command::new("add-ip-btn", "Добавить")
             .icon(IconName::Plus)
             .on_trigger(move |window, cx| {
                 add_entity.update(cx, |s, cx| s.add_receiver_by_ip(window, cx));
+            })
+            .button(env, cx);
+        let copy_niri_btn = Command::new("copy-niri-cfg-btn", "Копировать niri config.kdl")
+            .icon(Lucide::Copy)
+            .on_trigger(move |window, cx| {
+                copy_niri_entity.update(cx, |s, cx| {
+                    let snippet = luch::build_niri_config_snippet(&s.receivers);
+                    cx.write_to_clipboard(ClipboardItem::new_string(snippet));
+                    Notice::new(
+                        "Сниппет для ~/.config/niri/config.kdl скопирован (имена: ~/.config/luch/virtual-outputs.json)",
+                    )
+                    .push(window, cx);
+                });
             })
             .button(env, cx);
 
@@ -699,6 +722,19 @@ impl AppShell {
                     .items_end()
                     .child(div().flex_1().child(TextField::new(&self.add_ip_field).label("Добавить клиента вручную")))
                     .child(add_btn),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.colors().text.opacity(0.65))
+                            .child("Имена выходов сохраняются в ~/.config/luch/virtual-outputs.json"),
+                    )
+                    .child(copy_niri_btn),
             );
 
         let pairing_card: Option<AnyElement> = self.pairing_target.as_ref().map(|(pid, pname)| {

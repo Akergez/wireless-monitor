@@ -80,7 +80,7 @@ index 7b63f2d..cc8f8d3 100644
                  luch_proto::schema::assert_valid("welcome", &w.to_value());
              }
 diff --git a/luch-recv/src/input.rs b/luch-recv/src/input.rs
-index e9593cf..0054339 100644
+index e9593cf..c366aca 100644
 --- a/luch-recv/src/input.rs
 +++ b/luch-recv/src/input.rs
 @@ -46,12 +46,19 @@ const QUIET: Duration = Duration::from_millis(1500);
@@ -103,7 +103,7 @@ index e9593cf..0054339 100644
      /// Notches, positive up / right (GStreamer's sign).
      Scroll {
          dx: f64,
-@@ -62,6 +69,11 @@ pub enum Nav {
+@@ -62,12 +69,20 @@ pub enum Nav {
          name: String,
          down: bool,
      },
@@ -115,7 +115,16 @@ index e9593cf..0054339 100644
      /// `at` None: lifted.
      Touch {
          id: u32,
-@@ -318,6 +330,8 @@ struct State {
+         at: Option<(f64, f64)>,
+         pressure: f64,
+     },
++    /// Explicit pause/resume from the native Wayland host so pointer-lock, shortcuts-inhibit,
++    /// and input forwarding can never desynchronize.
++    SetPaused(bool),
+ }
+ 
+ /// A navigation event as `Nav`, its coordinates divided by the picture's `size`; None for others (commands).
+@@ -318,6 +333,8 @@ struct State {
      pointer: Option<Pointer>,
      /// Fractional wheel notches not yet sent.
      wheel_rest: (f64, f64),
@@ -124,7 +133,7 @@ index e9593cf..0054339 100644
      keys_used: bool,
      next_event: u16,
      events: VecDeque<(u16, u16, bool, Instant)>,
-@@ -341,6 +355,19 @@ impl State {
+@@ -341,6 +358,19 @@ impl State {
                  p.abs = Some((frac(*x), frac(*y)));
                  "mouse"
              }
@@ -144,7 +153,7 @@ index e9593cf..0054339 100644
              Nav::Button { bit, down, at } => {
                  let p = self.pointer.get_or_insert_with(Pointer::default);
                  p.abs = Some((frac(at.0), frac(at.1)));
-@@ -351,6 +378,16 @@ impl State {
+@@ -351,6 +381,16 @@ impl State {
                  }
                  "mouse"
              }
@@ -161,7 +170,7 @@ index e9593cf..0054339 100644
              Nav::Scroll { dx, dy } => {
                  let p = self.pointer.get_or_insert_with(Pointer::default);
                  // GStreamer's up is positive; the record's down is.
-@@ -382,6 +419,21 @@ impl State {
+@@ -382,6 +422,21 @@ impl State {
                  self.next_event = self.next_event.wrapping_add(1);
                  "keyboard"
              }
@@ -183,24 +192,102 @@ index e9593cf..0054339 100644
              Nav::Touch { id, at, pressure } => {
                  let t = self.touches.get_or_insert_with(BTreeMap::new);
                  match at {
-@@ -489,10 +541,15 @@ pub fn run(
+@@ -400,6 +455,7 @@ impl State {
+                 }
+                 "touch"
+             }
++            Nav::SetPaused(_) => "keyboard",
+         }
+     }
+ 
+@@ -482,34 +538,68 @@ pub fn run(
+     let (mut last_send, mut last_nav) = (Instant::now(), Instant::now());
+     let mut after_release = 0u8;
+     let (mut told, mut told_no) = (false, false);
++    let (mut mod_ctrl, mut mod_alt) = (false, false);
+     while !stop.load(Ordering::Relaxed) {
+         let now = Instant::now();
+         let mut changed = false;
+         match navs.recv_timeout(RESEND) {
++            Ok(Nav::SetPaused(p)) => {
++                last_nav = now;
++                if st.paused != p {
++                    st.paused = p;
++                    st.release(now);
++                    mod_ctrl = false;
++                    mod_alt = false;
++                    changed = true;
++                    if shared.granted() {
++                        prompt.tell(
++                            "input",
++                            &if st.paused {
++                                format!("You let go of {sender}")
++                            } else {
++                                format!("You control {sender} again")
++                            },
++                            "Ctrl+Alt+Esc toggles capture · Ctrl+Alt+F toggles fullscreen",
++                        );
++                    }
++                }
++            }
              Ok(n) => {
                  last_nav = now;
++                // Track Ctrl/Alt even while paused so Ctrl+Alt+Esc can always unpause.
++                let key_ev = match &n {
++                    Nav::Key { name, down } => evdev_key(name).map(|c| (c, *down)),
++                    Nav::EvdevKey { code, down } => Some((*code, *down)),
++                    _ => None,
++                };
++                if let Some((c, d)) = key_ev {
++                    if c == KEY_LEFTCTRL || c == KEY_RIGHTCTRL {
++                        mod_ctrl = d;
++                    } else if c == KEY_LEFTALT || c == KEY_RIGHTALT {
++                        mod_alt = d;
++                    }
++                }
                  // Ctrl+Alt+Esc: let go, or take control back. Not passed on.
 -                if let Nav::Key { name, down: true } = &n {
-+                let is_esc_down = match &n {
-+                    Nav::Key { name, down: true } => evdev_key(name) == Some(KEY_ESC),
-+                    Nav::EvdevKey { code, down: true } => *code == KEY_ESC,
-+                    _ => false,
-+                };
-+                if is_esc_down {
-                     let ctrl = st.held.contains(&KEY_LEFTCTRL) || st.held.contains(&KEY_RIGHTCTRL);
-                     let alt = st.held.contains(&KEY_LEFTALT) || st.held.contains(&KEY_RIGHTALT);
+-                    let ctrl = st.held.contains(&KEY_LEFTCTRL) || st.held.contains(&KEY_RIGHTCTRL);
+-                    let alt = st.held.contains(&KEY_LEFTALT) || st.held.contains(&KEY_RIGHTALT);
 -                    if ctrl && alt && evdev_key(name) == Some(KEY_ESC) {
-+                    if ctrl && alt {
-                         st.paused = !st.paused;
-                         st.release(now);
-                         changed = true;
+-                        st.paused = !st.paused;
+-                        st.release(now);
+-                        changed = true;
+-                        if shared.granted() {
+-                            prompt.tell(
+-                                "input",
+-                                &if st.paused {
+-                                    format!("You let go of {sender}")
+-                                } else {
+-                                    format!("You control {sender} again")
+-                                },
+-                                "Ctrl+Alt+Esc in the window switches",
+-                            );
+-                        }
++                let is_esc_down = matches!(key_ev, Some((KEY_ESC, true)));
++                let mut toggled = false;
++                if is_esc_down && mod_ctrl && mod_alt {
++                    st.paused = !st.paused;
++                    st.release(now);
++                    changed = true;
++                    toggled = true;
++                    if shared.granted() {
++                        prompt.tell(
++                            "input",
++                            &if st.paused {
++                                format!("You let go of {sender}")
++                            } else {
++                                format!("You control {sender} again")
++                            },
++                            "Ctrl+Alt+Esc in the window switches",
++                        );
+                     }
+                 }
+-                if !st.paused {
++                if !st.paused && !toggled {
+                     let kind = st.take(&n, now);
+                     changed = true;
+                     if wanted
 diff --git a/luch-recv/src/lib.rs b/luch-recv/src/lib.rs
 index 14be154..dd62850 100644
 --- a/luch-recv/src/lib.rs
@@ -564,10 +651,10 @@ index 3da438a..525c1d7 100644
      let caps = gst::Caps::new_empty_simple(caps);
 diff --git a/luch-recv/src/wayland_host.rs b/luch-recv/src/wayland_host.rs
 new file mode 100644
-index 0000000..628946f
+index 0000000..1acb88d
 --- /dev/null
 +++ b/luch-recv/src/wayland_host.rs
-@@ -0,0 +1,815 @@
+@@ -0,0 +1,887 @@
 +//! Native Wayland window host for `luch-recv` (`waylandsink` + `VideoOverlay`).
 +//!
 +//! Owns the `wl_surface` / `xdg_toplevel` so it can:
@@ -638,7 +725,10 @@ index 0000000..628946f
 +    pointer_locked: bool,
 +    surface: Option<wl_surface::WlSurface>,
 +    _xdg_surface: Option<xdg_surface::XdgSurface>,
-+    _toplevel: Option<xdg_toplevel::XdgToplevel>,
++    toplevel: Option<xdg_toplevel::XdgToplevel>,
++    target_output: Option<wl_output::WlOutput>,
++    is_fullscreen: bool,
++    reapplied_fullscreen: bool,
 +    pointer: Option<wl_pointer::WlPointer>,
 +    _keyboard: Option<wl_keyboard::WlKeyboard>,
 +    backing_pool: Option<wl_shm_pool::WlShmPool>,
@@ -684,7 +774,10 @@ index 0000000..628946f
 +            pointer_locked: false,
 +            surface: None,
 +            _xdg_surface: None,
-+            _toplevel: None,
++            toplevel: None,
++            target_output: None,
++            is_fullscreen: false,
++            reapplied_fullscreen: false,
 +            pointer: None,
 +            _keyboard: None,
 +            backing_pool: None,
@@ -723,10 +816,20 @@ index 0000000..628946f
 +                .outputs
 +                .iter()
 +                .find(|(_, name)| name.as_deref() == Some(want))
-+                .map(|(o, _)| o)
++                .map(|(o, _)| o.clone())
 +        });
-+        toplevel.set_fullscreen(matched_output);
++        let known_outputs: Vec<&str> = state
++            .outputs
++            .iter()
++            .filter_map(|(_, n)| n.as_deref())
++            .collect();
++        eprintln!(
++            "[luch-recv] outputs={known_outputs:?} target={target_output:?} matched={}",
++            matched_output.is_some()
++        );
++        toplevel.set_fullscreen(matched_output.as_ref());
 +        surface.commit();
++        state.target_output = matched_output;
 +
 +        if let Some(seat) = state.seat.as_ref() {
 +            let pointer = seat.get_pointer(&qh, ());
@@ -757,7 +860,7 @@ index 0000000..628946f
 +
 +        state.surface = Some(surface);
 +        state._xdg_surface = Some(xdg_surface);
-+        state._toplevel = Some(toplevel);
++        state.toplevel = Some(toplevel);
 +
 +        queue
 +            .roundtrip(&mut state)
@@ -1093,6 +1196,14 @@ index 0000000..628946f
 +            if let Some(surface) = state.surface.as_ref() {
 +                surface.commit();
 +            }
++            // Re-assert fullscreen on the target output once mapped: compositors like niri
++            // reliably run move_to_output + set_fullscreen on mapped toplevels.
++            if !state.reapplied_fullscreen && state.target_output.is_some() {
++                state.reapplied_fullscreen = true;
++                if let Some(toplevel) = state.toplevel.as_ref() {
++                    toplevel.set_fullscreen(state.target_output.as_ref());
++                }
++            }
 +        }
 +    }
 +}
@@ -1107,10 +1218,18 @@ index 0000000..628946f
 +        _: &QueueHandle<Self>,
 +    ) {
 +        match event {
-+            xdg_toplevel::Event::Configure { width, height, .. } => {
++            xdg_toplevel::Event::Configure {
++                width,
++                height,
++                states,
++            } => {
 +                if width > 0 && height > 0 {
 +                    state.pending_size = (width, height);
 +                }
++                state.is_fullscreen = states.chunks_exact(4).any(|c| {
++                    u32::from_ne_bytes([c[0], c[1], c[2], c[3]])
++                        == xdg_toplevel::State::Fullscreen as u32
++                });
 +            }
 +            xdg_toplevel::Event::Close => {
 +                state.shared.closed.store(true, Ordering::Relaxed);
@@ -1346,8 +1465,8 @@ index 0000000..628946f
 +                    } else if code == 56 || code == 100 {
 +                        state.held_alt = down;
 +                    } else if code == 1 && down && state.held_ctrl && state.held_alt {
-+                        // Ctrl+Alt+Esc: toggle BOTH pointer lock AND keyboard-shortcuts-inhibit
-+                        // so the client compositor immediately regains all shortcuts and cursor!
++                        // Ctrl+Alt+Esc: toggle pointer lock + keyboard-shortcuts-inhibit + input pause
++                        // in lockstep so the client compositor immediately regains/releases control.
 +                        if state.locked_pointer.is_some() || state.inhibitor.is_some() {
 +                            if let Some(lp) = state.locked_pointer.take() {
 +                                lp.destroy();
@@ -1356,6 +1475,7 @@ index 0000000..628946f
 +                                inh.destroy();
 +                            }
 +                            state.pointer_locked = false;
++                            state.send(Nav::SetPaused(true));
 +                        } else if let Some(surf) = state.surface.as_ref() {
 +                            if let (Some(pc), Some(ptr)) =
 +                                (state.pointer_constraints.as_ref(), state.pointer.as_ref())
@@ -1374,7 +1494,46 @@ index 0000000..628946f
 +                            {
 +                                state.inhibitor = Some(mgr.inhibit_shortcuts(surf, seat, qh, ()));
 +                            }
++                            state.send(Nav::SetPaused(false));
 +                        }
++                        return;
++                    } else if code == 33 && down && state.held_ctrl && state.held_alt {
++                        // Ctrl+Alt+F: toggle fullscreen (and restore target output + capture when entering).
++                        if let Some(toplevel) = state.toplevel.as_ref() {
++                            if state.is_fullscreen {
++                                toplevel.unset_fullscreen();
++                            } else {
++                                toplevel.set_fullscreen(state.target_output.as_ref());
++                                if state.locked_pointer.is_none() {
++                                    if let (Some(surf), Some(pc), Some(ptr)) = (
++                                        state.surface.as_ref(),
++                                        state.pointer_constraints.as_ref(),
++                                        state.pointer.as_ref(),
++                                    ) {
++                                        state.locked_pointer = Some(pc.lock_pointer(
++                                            surf,
++                                            ptr,
++                                            None,
++                                            zwp_pointer_constraints_v1::Lifetime::Persistent,
++                                            qh,
++                                            (),
++                                        ));
++                                    }
++                                }
++                                if state.inhibitor.is_none() {
++                                    if let (Some(surf), Some(mgr), Some(seat)) = (
++                                        state.surface.as_ref(),
++                                        state.inhibit_mgr.as_ref(),
++                                        state.seat.as_ref(),
++                                    ) {
++                                        state.inhibitor =
++                                            Some(mgr.inhibit_shortcuts(surf, seat, qh, ()));
++                                    }
++                                }
++                                state.send(Nav::SetPaused(false));
++                            }
++                        }
++                        return;
 +                    }
 +                    state.send(Nav::EvdevKey { code, down });
 +                }
@@ -1471,19 +1630,102 @@ index 1595d79..f37e84c 100644
      Spec {
          name: "Luch touch screen",
 diff --git a/luchd/src/mirror.rs b/luchd/src/mirror.rs
-index a427789..ee926c4 100644
+index a427789..26113a1 100644
 --- a/luchd/src/mirror.rs
 +++ b/luchd/src/mirror.rs
-@@ -1536,7 +1536,7 @@ pub fn niri_virtual_available() -> bool {
+@@ -1536,7 +1536,90 @@ pub fn niri_virtual_available() -> bool {
              .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("niri-virtual").is_file()))
  }
  
 -async fn niri_virtual(name: &str, (w, h): (u32, u32)) -> Result<NiriVirtual, String> {
++fn sanitize_virtual_slug(raw: &str) -> String {
++    let mut out = String::new();
++    let mut last_dash = false;
++    for c in raw.chars() {
++        if c.is_ascii_alphanumeric() || c == '_' {
++            out.push(c);
++            last_dash = false;
++        } else if c == '-' || !last_dash {
++            if !out.is_empty() && !last_dash {
++                out.push('-');
++                last_dash = true;
++            }
++        }
++    }
++    out.trim_matches('-').to_string()
++}
++
++/// Persistent, IP-independent `niri` virtual output name for a receiver, stored in
++/// `~/.config/luch/virtual-outputs.json` (`receiver_id -> output_name`) so `niri`'s
++/// `config.kdl` layout rules keep matching across reconnects and DHCP IP changes.
++fn persistent_virtual_name(id: &str, name: &str) -> String {
++    use std::collections::BTreeMap;
++    use std::sync::Mutex;
++
++    static LOCK: Mutex<()> = Mutex::new(());
++    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
++
++    let path = crate::config_dir()
++        .ok()
++        .map(|d| d.join("virtual-outputs.json"));
++    let mut map: BTreeMap<String, String> = path
++        .as_ref()
++        .and_then(|p| std::fs::read_to_string(p).ok())
++        .and_then(|s| serde_json::from_str(&s).ok())
++        .unwrap_or_default();
++
++    if !id.is_empty() {
++        if let Some(existing) = map.get(id).filter(|v| !v.trim().is_empty()) {
++            return existing.clone();
++        }
++    }
++
++    let slug = sanitize_virtual_slug(name);
++    let base = if !slug.is_empty() {
++        if slug.starts_with("LUCH-") {
++            slug
++        } else {
++            format!("LUCH-{slug}")
++        }
++    } else {
++        let id_tag: String = id
++            .chars()
++            .filter(|c| c.is_ascii_alphanumeric())
++            .take(8)
++            .collect();
++        if id_tag.is_empty() {
++            "LUCH-display".to_string()
++        } else {
++            format!("LUCH-{id_tag}")
++        }
++    };
++
++    let mut candidate = base.clone();
++    let mut suffix = 2u32;
++    while map.iter().any(|(k, v)| k != id && v == &candidate) {
++        candidate = format!("{base}-{suffix}");
++        suffix += 1;
++    }
++
++    if !id.is_empty() {
++        map.insert(id.to_string(), candidate.clone());
++        if let Some(p) = path {
++            if let Ok(json) = serde_json::to_string_pretty(&map) {
++                let tmp = p.with_extension("json.tmp");
++                if std::fs::write(&tmp, format!("{json}\n")).is_ok() {
++                    let _ = std::fs::rename(&tmp, &p);
++                }
++            }
++        }
++    }
++    candidate
++}
++
 +async fn niri_virtual(name: &str, (w, h): (u32, u32), fps: u32) -> Result<NiriVirtual, String> {
      use std::collections::HashMap;
      use zbus::zvariant::{OwnedObjectPath, Value};
      let out = tokio::process::Command::new("niri-virtual")
-@@ -1550,7 +1550,7 @@ async fn niri_virtual(name: &str, (w, h): (u32, u32)) -> Result<NiriVirtual, Str
+@@ -1550,7 +1633,7 @@ async fn niri_virtual(name: &str, (w, h): (u32, u32)) -> Result<NiriVirtual, Str
              "--height",
              &h.to_string(),
              "--refresh-rate",
@@ -1492,7 +1734,7 @@ index a427789..ee926c4 100644
          ])
          .output()
          .await
-@@ -1575,7 +1575,13 @@ async fn niri_virtual(name: &str, (w, h): (u32, u32)) -> Result<NiriVirtual, Str
+@@ -1575,7 +1658,13 @@ async fn niri_virtual(name: &str, (w, h): (u32, u32)) -> Result<NiriVirtual, Str
          .await
          .map_err(e)?;
      let mut ropts: HashMap<&str, Value> = HashMap::new();
@@ -1507,7 +1749,7 @@ index a427789..ee926c4 100644
      let stream_path: OwnedObjectPath = session
          .call("RecordMonitor", &(name, ropts))
          .await
-@@ -5527,13 +5533,33 @@ pub async fn run(
+@@ -5527,13 +5616,20 @@ pub async fn run(
          None
      };
      let nv = if t.niri_virtual {
@@ -1515,6 +1757,9 @@ index a427789..ee926c4 100644
 -            niri_virtual(
 -                &format!("LUCH-{}", t.address.to_string().replace(['.', ':'], "-")),
 -                (size.width, size.height),
+-            )
+-            .await?,
+-        )
 +        use luch_proto::msg::Message as _;
 +        let max_fps = std::env::var("LUCH_MAX_FPS")
 +            .ok()
@@ -1526,23 +1771,8 @@ index a427789..ee926c4 100644
 +            .refresh
 +            .unwrap_or(FPS)
 +            .clamp(30, max_fps);
-+        let id_tag: String = t
-+            .id
-+            .chars()
-+            .filter(|c| c.is_ascii_alphanumeric())
-+            .take(8)
-+            .collect();
-+        let vname = if id_tag.is_empty() {
-+            format!("LUCH-{}", t.address.to_string().replace(['.', ':'], "-"))
-+        } else {
-+            format!(
-+                "LUCH-{}-{}",
-+                t.address.to_string().replace(['.', ':'], "-"),
-+                id_tag
-             )
--            .await?,
--        )
-+        };
++        let vname = persistent_virtual_name(&t.id, &t.name);
++        eprintln!("[niri-virtual] receiver {} ({}) -> output {}", t.name, t.id, vname);
 +        Some(niri_virtual(&vname, (size.width, size.height), recv_fps).await?)
      } else {
          None

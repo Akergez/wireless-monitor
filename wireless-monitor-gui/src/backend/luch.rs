@@ -1,5 +1,9 @@
 //! D-Bus client for `luchd` (`dev.luch.Luch1`).
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Command;
+
 use zbus::blocking::Connection;
 
 pub type ReceiverRow = (String, String, String, String, String, u16, bool, bool);
@@ -31,6 +35,113 @@ pub struct ReceiverInfo {
     pub connected: bool,
     pub mirroring: bool,
     pub stats_summary: Option<String>,
+    pub virtual_output: String,
+}
+
+fn virtual_outputs_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("luch").join("virtual-outputs.json"))
+}
+
+pub fn load_virtual_outputs() -> BTreeMap<String, String> {
+    virtual_outputs_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn sanitize_virtual_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+            last_dash = false;
+        } else if c == '-' || !last_dash {
+            if !out.is_empty() && !last_dash {
+                out.push('-');
+                last_dash = true;
+            }
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+pub fn resolve_virtual_output_name(
+    saved: &BTreeMap<String, String>,
+    id: &str,
+    name: &str,
+) -> String {
+    if !id.is_empty()
+        && let Some(existing) = saved.get(id).filter(|v| !v.trim().is_empty())
+    {
+        return existing.clone();
+    }
+    let slug = sanitize_virtual_slug(name);
+    if !slug.is_empty() {
+        if slug.starts_with("LUCH-") {
+            slug
+        } else {
+            format!("LUCH-{slug}")
+        }
+    } else {
+        let id_tag: String = id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(8)
+            .collect();
+        if id_tag.is_empty() {
+            "LUCH-display".to_string()
+        } else {
+            format!("LUCH-{id_tag}")
+        }
+    }
+}
+
+/// Build a ready-to-paste `~/.config/niri/config.kdl` snippet for all known clients.
+/// If outputs are currently active in `niri`, preserves their live `position x=... y=...`.
+pub fn build_niri_config_snippet(receivers: &[ReceiverInfo]) -> String {
+    let saved = load_virtual_outputs();
+    let mut names: Vec<String> = Vec::new();
+    for r in receivers {
+        if !names.contains(&r.virtual_output) {
+            names.push(r.virtual_output.clone());
+        }
+    }
+    for v in saved.values() {
+        if !v.trim().is_empty() && !names.contains(v) {
+            names.push(v.clone());
+        }
+    }
+
+    let live_outputs: serde_json::Value = Command::new("niri")
+        .args(["msg", "-j", "outputs"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice(&o.stdout).ok())
+        .unwrap_or(serde_json::Value::Null);
+
+    let mut out = String::from("// ~/.config/niri/config.kdl — Wireless Monitor\n");
+    if names.is_empty() {
+        out.push_str("// Подключите хотя бы один клиент, чтобы получить его имя выхода.\n");
+        return out;
+    }
+    for name in &names {
+        let logical = &live_outputs[name]["logical"];
+        if let (Some(x), Some(y)) = (logical["x"].as_i64(), logical["y"].as_i64()) {
+            out.push_str(&format!(
+                "output \"{name}\" {{\n    position x={x} y={y}\n}}\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "output \"{name}\" {{\n    // position x=1920 y=0\n}}\n"
+            ));
+        }
+    }
+    out
 }
 
 fn proxy() -> Result<Luch1ProxyBlocking<'static>, String> {
@@ -43,6 +154,7 @@ pub fn list_receivers() -> Result<Vec<ReceiverInfo>, String> {
     let rows = p
         .receivers()
         .map_err(|e| format!("luchd не отвечает: {e}"))?;
+    let saved_outputs = load_virtual_outputs();
     let mut out = Vec::with_capacity(rows.len());
     for (id, name, model, addr, _ifname, port, connected, mirroring) in rows {
         let stats_summary = if mirroring {
@@ -50,6 +162,7 @@ pub fn list_receivers() -> Result<Vec<ReceiverInfo>, String> {
         } else {
             None
         };
+        let virtual_output = resolve_virtual_output_name(&saved_outputs, &id, &name);
         out.push(ReceiverInfo {
             id,
             name,
@@ -59,6 +172,7 @@ pub fn list_receivers() -> Result<Vec<ReceiverInfo>, String> {
             connected,
             mirroring,
             stats_summary,
+            virtual_output,
         });
     }
     Ok(out)
