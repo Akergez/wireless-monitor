@@ -2,6 +2,7 @@
 /luch-linux/
 /luch-obs/
 /biri/
+/wireless-monitor-gui/target/
 
 # Build/runtime artifacts
 *.log

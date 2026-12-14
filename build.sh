@@ -4,7 +4,8 @@
 # Usage:
 #   ./build.sh client              Clone luch-linux, apply patch, build luch-recv
 #   ./build.sh server              Clone luch-linux & biri, apply patch, build luchd, luchctl, biri
-#   ./build.sh all                 Build both server and client binaries
+#   ./build.sh gui                 Build all-in-one fiber GUI (wireless-monitor-gui)
+#   ./build.sh all                 Build server, client, and GUI binaries
 #
 # Options:
 #   --skip-biri                    Skip cloning/building biri on server
@@ -42,12 +43,13 @@ done
 
 usage() {
     cat <<EOF
-Usage: $0 {client|server|all} [--skip-biri] [--install]
+Usage: $0 {client|server|gui|all} [--skip-biri] [--install]
 
 Targets:
   client   Clone luch-linux, apply minimal patch, build luch-recv (receiver for 2nd PC)
   server   Clone luch-linux & biri, apply minimal patch, build luchd, luchctl, and biri
-  all      Build both server and client binaries
+  gui      Build all-in-one fiber GUI (wireless-monitor-gui)
+  all      Build server, client, and GUI binaries
 
 Options:
   --skip-biri   Do not clone/build biri (if already installed)
@@ -127,12 +129,20 @@ build_server() {
     fi
 }
 
+build_gui() {
+    echo "[build] Building wireless-monitor-gui (fiber, release)..."
+    cargo build --release --manifest-path "$ROOT_DIR/wireless-monitor-gui/Cargo.toml"
+    echo "[build] GUI ready: $ROOT_DIR/wireless-monitor-gui/target/release/wireless-monitor-gui"
+}
+
 case "$MODE" in
     client) build_client ;;
     server) build_server ;;
+    gui)    build_gui ;;
     all)
         build_server
         build_client
+        build_gui
         ;;
     ""|help|-h|--help)
         usage

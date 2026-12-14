@@ -28,6 +28,10 @@
 # На клиенте (сборка только luch-recv):
 ./build.sh client
 
+# AIO GUI-приложение на fiber (gpui-mobile-components):
+./build.sh gui
+# Запуск: ./wireless-monitor-gui/target/release/wireless-monitor-gui
+
 # Всё сразу:
 ./build.sh all
 ```
