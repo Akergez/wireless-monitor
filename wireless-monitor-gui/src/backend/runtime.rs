@@ -162,10 +162,9 @@ context.modules = [
             }
             let cfg_dir = Self::config_base().join(format!("mon-{}", mon.name));
             let _ = fs::create_dir_all(&cfg_dir);
-            let gst_reg = Self::state_dir().join(format!("gst-registry-{}.bin", mon.name));
             let mut cmd = Command::new(&bin);
             cmd.env("XDG_CONFIG_HOME", &cfg_dir)
-                .env("GST_REGISTRY", &gst_reg)
+                .env("GST_REGISTRY_FORK", "no")
                 .args([
                     "--allow",
                     "--name",
