@@ -130,6 +130,28 @@ index 3da438a..157332f 100644
      fn video(
          &self,
          codec: &str,
+diff --git a/luchd/src/discovery.rs b/luchd/src/discovery.rs
+index 5476ddc..e657c80 100644
+--- a/luchd/src/discovery.rs
++++ b/luchd/src/discovery.rs
+@@ -338,7 +338,16 @@ impl Worker {
+                         eprintln!("[luchd] no Avahi ({e}): receivers are found without mDNS until avahi-daemon runs");
+                         told = true;
+                     }
+-                    tokio::time::sleep(Duration::from_secs(10)).await;
++                    let until = tokio::time::Instant::now() + Duration::from_secs(10);
++                    loop {
++                        tokio::select! {
++                            _ = tokio::time::sleep_until(until) => break,
++                            Some((id, reply)) = self.requests.recv() => {
++                                let r = st.lock().await.found.get(&id).cloned();
++                                let _ = reply.send(r.ok_or_else(|| format!("unknown receiver: {id}")));
++                            }
++                        }
++                    }
+                 }
+             }
+         };
 diff --git a/luchd/src/mirror.rs b/luchd/src/mirror.rs
 index a427789..5e48bf3 100644
 --- a/luchd/src/mirror.rs
