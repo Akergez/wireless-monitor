@@ -215,18 +215,19 @@ index 14be154..dd62850 100644
  pub mod session;
  #[cfg(any(test, feature = "testing"))]
 diff --git a/luch-recv/src/main.rs b/luch-recv/src/main.rs
-index 3a1b71a..5198ee0 100644
+index 3a1b71a..2e1a204 100644
 --- a/luch-recv/src/main.rs
 +++ b/luch-recv/src/main.rs
-@@ -23,6 +23,7 @@ options:
+@@ -23,6 +23,8 @@ options:
    --name NAME        the name senders list (default: the host name)
    --window WxH       the box the window opens within, at the stream's proportions (default 1280x800);
                       `native` opens it at the stream's own size
 +  --display WxH[@Hz] announce this monitor mode in hw.display (e.g. 2560x1440@240 for virtual displays)
++  --output NAME      open fullscreen on this Wayland output (e.g. DP-1, DP-2)
    --audio-buffer MS  the sound device's buffer (default 20)
    --audio-wait MS    the most the sound waits for a slow network (default 30; more rides out longer Wi-Fi stalls
                       whole, at that much more delay)
-@@ -123,6 +124,26 @@ fn main() {
+@@ -123,6 +125,29 @@ fn main() {
                      }
                  }
              }
@@ -250,6 +251,9 @@ index 3a1b71a..5198ee0 100644
 +                    }
 +                }
 +            }
++            "--output" => {
++                media.output = Some(value("Wayland output name (e.g. DP-1)"));
++            }
              "--audio-wait" => {
                  media.audio_wait_ms = match value("milliseconds").parse::<u32>() {
                      Ok(ms) if ms <= 1000 => ms,
@@ -269,27 +273,30 @@ index d9883a0..5686a92 100644
      fn video(
          &self,
 diff --git a/luch-recv/src/player.rs b/luch-recv/src/player.rs
-index 3da438a..0d5154e 100644
+index 3da438a..525c1d7 100644
 --- a/luch-recv/src/player.rs
 +++ b/luch-recv/src/player.rs
-@@ -36,6 +36,8 @@ pub struct Config {
+@@ -36,6 +36,10 @@ pub struct Config {
      pub prefer_pcm: bool,
      /// Writes the sound played to this WAV file (dac.rs): what the speakers got, to be checked for crackle.
      pub tap: Option<std::path::PathBuf>,
 +    /// Target monitor mode `(width, height, refresh_hz)` announced in `hw.display` (for virtual monitors).
 +    pub display: Option<(u32, u32, Option<u32>)>,
++    /// Optional Wayland output name (e.g. `DP-1`, `DP-2`) to open fullscreen on.
++    pub output: Option<String>,
  }
  
  impl Default for Config {
-@@ -48,6 +50,7 @@ impl Default for Config {
+@@ -48,6 +52,8 @@ impl Default for Config {
              audio_wait_ms: 30,
              prefer_pcm: false,
              tap: None,
 +            display: None,
++            output: None,
          }
      }
  }
-@@ -111,19 +114,20 @@ pub struct Video {
+@@ -111,19 +117,20 @@ pub struct Video {
      src: gst_app::AppSrc,
      pub shown: Arc<Shown>,
      codec: &'static str,
@@ -313,7 +320,7 @@ index 3da438a..0d5154e 100644
          };
          // The box's size is a frame in memory from the start: videoscale only passes a GPU decoder's frames
          // (VAMemory, D3D, CUDA) through and cannot scale them, so with the filter open at first a VA-API decoder
-@@ -134,62 +138,128 @@ impl Video {
+@@ -134,62 +141,133 @@ impl Video {
          } else {
              ""
          };
@@ -357,7 +364,12 @@ index 3da438a..0d5154e 100644
 +                        .map(|n| n.to_string_lossy().into_owned())
 +                })
 +                .unwrap_or_else(|| "luch-recv".into());
-+            match crate::wayland_host::WaylandHost::open(&app_id, &app_id, init_sz) {
++            match crate::wayland_host::WaylandHost::open(
++                &app_id,
++                &app_id,
++                init_sz,
++                cfg.output.as_deref(),
++            ) {
 +                Ok(h) => Some(Arc::new(h)),
 +                Err(e) => {
 +                    eprintln!("[luch-recv] native Wayland host unavailable ({e}); falling back to autovideosink");
@@ -488,7 +500,7 @@ index 3da438a..0d5154e 100644
          })
      }
  
-@@ -205,12 +275,18 @@ impl Video {
+@@ -205,12 +283,18 @@ impl Video {
      }
  
      pub fn error(&self) -> Option<(String, bool)> {
@@ -507,7 +519,7 @@ index 3da438a..0d5154e 100644
          let Some(pad) = self
              .pipeline
              .by_name("dec")
-@@ -287,6 +363,10 @@ impl Media for Gst {
+@@ -287,6 +371,10 @@ impl Media for Gst {
          sound_formats(plays_opus(), self.cfg.prefer_pcm)
      }
  
@@ -518,7 +530,7 @@ index 3da438a..0d5154e 100644
      fn video(
          &self,
          codec: &str,
-@@ -531,6 +611,31 @@ pub fn decoders() -> Vec<Decoder> {
+@@ -531,6 +619,31 @@ pub fn decoders() -> Vec<Decoder> {
          .collect()
  }
  
@@ -552,10 +564,10 @@ index 3da438a..0d5154e 100644
      let caps = gst::Caps::new_empty_simple(caps);
 diff --git a/luch-recv/src/wayland_host.rs b/luch-recv/src/wayland_host.rs
 new file mode 100644
-index 0000000..f8a24e6
+index 0000000..628946f
 --- /dev/null
 +++ b/luch-recv/src/wayland_host.rs
-@@ -0,0 +1,759 @@
+@@ -0,0 +1,815 @@
 +//! Native Wayland window host for `luch-recv` (`waylandsink` + `VideoOverlay`).
 +//!
 +//! Owns the `wl_surface` / `xdg_toplevel` so it can:
@@ -579,8 +591,8 @@ index 0000000..f8a24e6
 +use gstreamer_video as gst_video;
 +use gstreamer_video::prelude::*;
 +use wayland_client::protocol::{
-+    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-+    wl_surface,
++    wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
++    wl_shm_pool, wl_surface,
 +};
 +use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 +use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
@@ -616,8 +628,9 @@ index 0000000..f8a24e6
 +    shm: Option<wl_shm::WlShm>,
 +    wm_base: Option<xdg_wm_base::XdgWmBase>,
 +    seat: Option<wl_seat::WlSeat>,
++    outputs: Vec<(wl_output::WlOutput, Option<String>)>,
 +    inhibit_mgr: Option<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1>,
-+    _inhibitor: Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1>,
++    inhibitor: Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1>,
 +    pointer_constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
 +    rel_pointer_mgr: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
 +    locked_pointer: Option<zwp_locked_pointer_v1::ZwpLockedPointerV1>,
@@ -639,7 +652,12 @@ index 0000000..f8a24e6
 +}
 +
 +impl WaylandHost {
-+    pub fn open(title: &str, app_id: &str, initial_size: (i32, i32)) -> Result<Self, String> {
++    pub fn open(
++        title: &str,
++        app_id: &str,
++        initial_size: (i32, i32),
++        target_output: Option<&str>,
++    ) -> Result<Self, String> {
 +        let conn = Connection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
 +        let mut queue = conn.new_event_queue::<State>();
 +        let qh = queue.handle();
@@ -656,8 +674,9 @@ index 0000000..f8a24e6
 +            shm: None,
 +            wm_base: None,
 +            seat: None,
++            outputs: Vec::new(),
 +            inhibit_mgr: None,
-+            _inhibitor: None,
++            inhibitor: None,
 +            pointer_constraints: None,
 +            rel_pointer_mgr: None,
 +            locked_pointer: None,
@@ -683,6 +702,10 @@ index 0000000..f8a24e6
 +        queue
 +            .roundtrip(&mut state)
 +            .map_err(|e| format!("wayland roundtrip 1: {e}"))?;
++        // Second roundtrip so wl_output::Event::Name arrives for every bound output.
++        queue
++            .roundtrip(&mut state)
++            .map_err(|e| format!("wayland roundtrip outputs: {e}"))?;
 +
 +        let compositor = state
 +            .compositor
@@ -695,14 +718,21 @@ index 0000000..f8a24e6
 +        let toplevel = xdg_surface.get_toplevel(&qh, ());
 +        toplevel.set_title(title.to_string());
 +        toplevel.set_app_id(app_id.to_string());
-+        toplevel.set_fullscreen(None);
++        let matched_output = target_output.and_then(|want| {
++            state
++                .outputs
++                .iter()
++                .find(|(_, name)| name.as_deref() == Some(want))
++                .map(|(o, _)| o)
++        });
++        toplevel.set_fullscreen(matched_output);
 +        surface.commit();
 +
 +        if let Some(seat) = state.seat.as_ref() {
 +            let pointer = seat.get_pointer(&qh, ());
 +            state._keyboard = Some(seat.get_keyboard(&qh, ()));
 +            if let Some(mgr) = state.inhibit_mgr.as_ref() {
-+                state._inhibitor = Some(mgr.inhibit_shortcuts(&surface, seat, &qh, ()));
++                state.inhibitor = Some(mgr.inhibit_shortcuts(&surface, seat, &qh, ()));
 +                eprintln!("[luch-recv] requested Wayland keyboard-shortcuts-inhibit");
 +            }
 +            if let Some(rel_mgr) = state.rel_pointer_mgr.as_ref() {
@@ -983,6 +1013,10 @@ index 0000000..f8a24e6
 +                "wl_seat" if state.seat.is_none() => {
 +                    state.seat = Some(registry.bind(name, version.min(5), qh, ()));
 +                }
++                "wl_output" => {
++                    let out: wl_output::WlOutput = registry.bind(name, version.min(4), qh, ());
++                    state.outputs.push((out, None));
++                }
 +                "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
 +                    state.inhibit_mgr = Some(registry.bind(name, version.min(1), qh, ()));
 +                }
@@ -1095,6 +1129,23 @@ index 0000000..f8a24e6
 +        _: &Connection,
 +        _: &QueueHandle<Self>,
 +    ) {
++    }
++}
++
++impl Dispatch<wl_output::WlOutput, ()> for State {
++    fn event(
++        state: &mut Self,
++        output: &wl_output::WlOutput,
++        event: wl_output::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        if let wl_output::Event::Name { name } = event {
++            if let Some((_, slot)) = state.outputs.iter_mut().find(|(o, _)| o == output) {
++                *slot = Some(name);
++            }
++        }
 +    }
 +}
 +
@@ -1277,41 +1328,58 @@ index 0000000..f8a24e6
 +        _: &Connection,
 +        qh: &QueueHandle<Self>,
 +    ) {
-+        if let wl_keyboard::Event::Key {
-+            key,
-+            state: key_state,
-+            ..
-+        } = event
-+        {
-+            if let WEnum::Value(s) = key_state {
-+                let down = s == wl_keyboard::KeyState::Pressed;
-+                let code = key as u16;
-+                if code == 29 || code == 97 {
-+                    state.held_ctrl = down;
-+                } else if code == 56 || code == 100 {
-+                    state.held_alt = down;
-+                } else if code == 1 && down && state.held_ctrl && state.held_alt {
-+                    // Ctrl+Alt+Esc: toggle pointer lock so the user can escape back to the client desktop.
-+                    if let Some(lp) = state.locked_pointer.take() {
-+                        lp.destroy();
-+                        state.pointer_locked = false;
-+                    } else if let (Some(pc), Some(surf), Some(ptr)) = (
-+                        state.pointer_constraints.as_ref(),
-+                        state.surface.as_ref(),
-+                        state.pointer.as_ref(),
-+                    ) {
-+                        state.locked_pointer = Some(pc.lock_pointer(
-+                            surf,
-+                            ptr,
-+                            None,
-+                            zwp_pointer_constraints_v1::Lifetime::Persistent,
-+                            qh,
-+                            (),
-+                        ));
-+                    }
-+                }
-+                state.send(Nav::EvdevKey { code, down });
++        match event {
++            wl_keyboard::Event::Leave { .. } => {
++                state.held_ctrl = false;
++                state.held_alt = false;
 +            }
++            wl_keyboard::Event::Key {
++                key,
++                state: key_state,
++                ..
++            } => {
++                if let WEnum::Value(s) = key_state {
++                    let down = s == wl_keyboard::KeyState::Pressed;
++                    let code = key as u16;
++                    if code == 29 || code == 97 {
++                        state.held_ctrl = down;
++                    } else if code == 56 || code == 100 {
++                        state.held_alt = down;
++                    } else if code == 1 && down && state.held_ctrl && state.held_alt {
++                        // Ctrl+Alt+Esc: toggle BOTH pointer lock AND keyboard-shortcuts-inhibit
++                        // so the client compositor immediately regains all shortcuts and cursor!
++                        if state.locked_pointer.is_some() || state.inhibitor.is_some() {
++                            if let Some(lp) = state.locked_pointer.take() {
++                                lp.destroy();
++                            }
++                            if let Some(inh) = state.inhibitor.take() {
++                                inh.destroy();
++                            }
++                            state.pointer_locked = false;
++                        } else if let Some(surf) = state.surface.as_ref() {
++                            if let (Some(pc), Some(ptr)) =
++                                (state.pointer_constraints.as_ref(), state.pointer.as_ref())
++                            {
++                                state.locked_pointer = Some(pc.lock_pointer(
++                                    surf,
++                                    ptr,
++                                    None,
++                                    zwp_pointer_constraints_v1::Lifetime::Persistent,
++                                    qh,
++                                    (),
++                                ));
++                            }
++                            if let (Some(mgr), Some(seat)) =
++                                (state.inhibit_mgr.as_ref(), state.seat.as_ref())
++                            {
++                                state.inhibitor = Some(mgr.inhibit_shortcuts(surf, seat, qh, ()));
++                            }
++                        }
++                    }
++                    state.send(Nav::EvdevKey { code, down });
++                }
++            }
++            _ => {}
 +        }
 +    }
 +}

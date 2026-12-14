@@ -171,6 +171,8 @@ context.modules = [
                     &mon.receiver_name(),
                     "--display",
                     &mon.mode_string(),
+                    "--output",
+                    &mon.name,
                     "--window",
                     "native",
                 ])
