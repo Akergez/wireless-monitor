@@ -325,10 +325,10 @@ index 3da438a..8f0f6d6 100644
          codec: &str,
 diff --git a/luch-recv/src/wayland_host.rs b/luch-recv/src/wayland_host.rs
 new file mode 100644
-index 0000000..a032392
+index 0000000..dad23a9
 --- /dev/null
 +++ b/luch-recv/src/wayland_host.rs
-@@ -0,0 +1,525 @@
+@@ -0,0 +1,616 @@
 +//! Native Wayland window host for `luch-recv` (`waylandsink` + `VideoOverlay`).
 +//!
 +//! Owns the `wl_surface` / `xdg_toplevel` so it can:
@@ -338,7 +338,7 @@ index 0000000..a032392
 +//!    directly to `crate::input::Nav` regardless of keyboard layout.
 +
 +use std::ffi::c_void;
-+use std::os::fd::{AsFd, AsRawFd};
++use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 +use std::sync::{
 +    atomic::{AtomicBool, Ordering},
 +    mpsc::Sender,
@@ -352,7 +352,8 @@ index 0000000..a032392
 +use gstreamer_video as gst_video;
 +use gstreamer_video::prelude::*;
 +use wayland_client::protocol::{
-+    wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface,
++    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
++    wl_surface,
 +};
 +use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 +use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
@@ -379,6 +380,7 @@ index 0000000..a032392
 +
 +struct State {
 +    compositor: Option<wl_compositor::WlCompositor>,
++    shm: Option<wl_shm::WlShm>,
 +    wm_base: Option<xdg_wm_base::XdgWmBase>,
 +    seat: Option<wl_seat::WlSeat>,
 +    inhibit_mgr: Option<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1>,
@@ -388,6 +390,9 @@ index 0000000..a032392
 +    _toplevel: Option<xdg_toplevel::XdgToplevel>,
 +    _pointer: Option<wl_pointer::WlPointer>,
 +    _keyboard: Option<wl_keyboard::WlKeyboard>,
++    backing_pool: Option<wl_shm_pool::WlShmPool>,
++    backing_buf: Option<wl_buffer::WlBuffer>,
++    backing_size: (i32, i32),
 +    pointer_xy: (f64, f64),
 +    pending_size: (i32, i32),
 +    shared: Arc<Shared>,
@@ -408,6 +413,7 @@ index 0000000..a032392
 +
 +        let mut state = State {
 +            compositor: None,
++            shm: None,
 +            wm_base: None,
 +            seat: None,
 +            inhibit_mgr: None,
@@ -417,6 +423,9 @@ index 0000000..a032392
 +            _toplevel: None,
 +            _pointer: None,
 +            _keyboard: None,
++            backing_pool: None,
++            backing_buf: None,
++            backing_size: (0, 0),
 +            pointer_xy: (0.0, 0.0),
 +            pending_size: initial_size,
 +            shared: shared.clone(),
@@ -603,6 +612,84 @@ index 0000000..a032392
 +            let _ = tx.send(nav);
 +        }
 +    }
++
++    /// Attach a black `wl_shm` buffer of size `w x h` to the parent `wl_surface` so the compositor maps
++    /// the `xdg_toplevel` (waylandsink renders into a child subsurface, which alone won't map the toplevel).
++    fn attach_backing(&mut self, w: i32, h: i32, qh: &QueueHandle<Self>) {
++        if self.backing_size == (w, h) && self.backing_buf.is_some() {
++            return;
++        }
++        let (Some(shm), Some(surface)) = (self.shm.as_ref(), self.surface.as_ref()) else {
++            return;
++        };
++        let stride = w * 4;
++        let bytes = (stride as usize).saturating_mul(h as usize);
++        if bytes == 0 || bytes > 64 * 1024 * 1024 {
++            return;
++        }
++        let raw_fd = unsafe {
++            libc::memfd_create(
++                c"luch-recv-bg".as_ptr(),
++                libc::MFD_CLOEXEC,
++            )
++        };
++        if raw_fd < 0 {
++            return;
++        }
++        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
++        if unsafe { libc::ftruncate(fd.as_raw_fd(), bytes as libc::off_t) } != 0 {
++            return;
++        }
++        if let Some(old_buf) = self.backing_buf.take() {
++            old_buf.destroy();
++        }
++        if let Some(old_pool) = self.backing_pool.take() {
++            old_pool.destroy();
++        }
++        let pool = shm.create_pool(fd.as_fd(), bytes as i32, qh, ());
++        let buf = pool.create_buffer(0, w, h, stride, wl_shm::Format::Xrgb8888, qh, ());
++        surface.attach(Some(&buf), 0, 0);
++        surface.damage_buffer(0, 0, w, h);
++        self.backing_pool = Some(pool);
++        self.backing_buf = Some(buf);
++        self.backing_size = (w, h);
++    }
++}
++
++impl Dispatch<wl_shm::WlShm, ()> for State {
++    fn event(
++        _: &mut Self,
++        _: &wl_shm::WlShm,
++        _: wl_shm::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++    }
++}
++
++impl Dispatch<wl_shm_pool::WlShmPool, ()> for State {
++    fn event(
++        _: &mut Self,
++        _: &wl_shm_pool::WlShmPool,
++        _: wl_shm_pool::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++    }
++}
++
++impl Dispatch<wl_buffer::WlBuffer, ()> for State {
++    fn event(
++        _: &mut Self,
++        _: &wl_buffer::WlBuffer,
++        _: wl_buffer::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++    }
 +}
 +
 +impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -623,6 +710,9 @@ index 0000000..a032392
 +            match interface.as_str() {
 +                "wl_compositor" => {
 +                    state.compositor = Some(registry.bind(name, version.min(4), qh, ()));
++                }
++                "wl_shm" => {
++                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
 +                }
 +                "xdg_wm_base" => {
 +                    state.wm_base = Some(registry.bind(name, version.min(2), qh, ()));
@@ -685,7 +775,7 @@ index 0000000..a032392
 +        event: xdg_surface::Event,
 +        _: &(),
 +        _: &Connection,
-+        _: &QueueHandle<Self>,
++        qh: &QueueHandle<Self>,
 +    ) {
 +        if let xdg_surface::Event::Configure { serial } = event {
 +            xdg_surface.ack_configure(serial);
@@ -695,6 +785,7 @@ index 0000000..a032392
 +                if let Some(overlay) = state.shared.overlay.lock().unwrap().as_ref() {
 +                    let _ = overlay.set_render_rectangle(0, 0, w, h);
 +                }
++                state.attach_backing(w, h, qh);
 +            }
 +            if let Some(surface) = state.surface.as_ref() {
 +                surface.commit();
