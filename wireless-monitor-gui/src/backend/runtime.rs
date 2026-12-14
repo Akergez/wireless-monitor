@@ -79,6 +79,15 @@ impl Runtime {
         Ok(())
     }
 
+    pub fn stop_luchd(&mut self) {
+        if let Some(mut c) = self.luchd.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = Command::new("pkill").args(["-x", "luchd"]).status();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+
     pub fn start_server_mic(&mut self, port: u16) -> Result<(), String> {
         if self.server_mic.is_some() {
             return Ok(());

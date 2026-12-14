@@ -289,6 +289,7 @@ impl AppShell {
                     }
                     let mut rt = runtime.lock().unwrap();
                     rt.stop_server_mic();
+                    rt.stop_luchd();
                 })
                 .await;
             let _ = this.update_in(cx, |shell, window, cx| {
