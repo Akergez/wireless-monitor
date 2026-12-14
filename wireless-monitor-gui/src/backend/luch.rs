@@ -106,7 +106,6 @@ pub fn add_receiver(addr: &str) -> Result<String, String> {
         .map_err(|e| format!("add_receiver: {e}"))
 }
 
-#[allow(dead_code)]
 pub fn pair(id: &str, code: &str) -> Result<String, String> {
     proxy()?
         .pair(id, code)

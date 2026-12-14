@@ -46,6 +46,8 @@ struct AppShell {
     server_error: Option<String>,
     receivers: Vec<ReceiverInfo>,
     connecting_id: Option<String>,
+    pairing_target: Option<(String, String)>,
+    pair_code_field: Entity<TextFieldState>,
     server_mic_enabled: bool,
     max_fps: u32,
     max_fps_choice: Entity<ChoiceState>,
@@ -84,6 +86,12 @@ impl AppShell {
             f
         });
 
+        let pair_code_field = cx.new(|cx| {
+            let mut f = TextFieldState::new(Purpose::Number, window, cx);
+            f.set_placeholder("6-значный код с экрана клиента (например 482915)", window, cx);
+            f
+        });
+
         let server_ip_field = cx.new(|cx| {
             let mut f = TextFieldState::new(Purpose::Plain, window, cx);
             f.set_placeholder("192.168.1.10 (IP сервера для микрофона)", window, cx);
@@ -108,6 +116,8 @@ impl AppShell {
             server_error: None,
             receivers: Vec::new(),
             connecting_id: None,
+            pairing_target: None,
+            pair_code_field,
             server_mic_enabled: false,
             max_fps: 60,
             max_fps_choice,
@@ -302,13 +312,14 @@ impl AppShell {
         .push(window, cx);
 
         cx.spawn_in(window, async move |this, cx| {
+            let bg_id = id.clone();
             let res = cx
                 .background_executor()
                 .spawn(async move {
                     if currently_mirroring {
-                        luch::stop_mirror(&id)
+                        luch::stop_mirror(&bg_id)
                     } else {
-                        luch::start_virtual_mirror(&id)
+                        luch::start_virtual_mirror(&bg_id)
                     }
                 })
                 .await;
@@ -322,6 +333,61 @@ impl AppShell {
                             format!("Виртуальный монитор запущен → {name}")
                         };
                         Notice::new(msg).push(window, cx);
+                    }
+                    Err(e) => {
+                        if e.contains("asks for pairing") || e.contains("luchctl pair") {
+                            shell.pairing_target = Some((id.clone(), name.clone()));
+                            Notice::new(format!(
+                                "{name} запросил спаривание — введите 6-значный код выше"
+                            ))
+                            .push(window, cx);
+                        } else {
+                            Notice::error(e).push(window, cx);
+                        }
+                    }
+                }
+                shell.refresh_receivers(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn submit_pair_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, name)) = self.pairing_target.clone() else {
+            return;
+        };
+        let digits: String = self
+            .pair_code_field
+            .read(cx)
+            .value(cx)
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        if digits.len() != 6 {
+            Notice::error("Введите ровно 6 цифр кода спаривания").push(window, cx);
+            return;
+        }
+        self.connecting_id = Some(id.clone());
+        cx.notify();
+        let pair_id = id.clone();
+        let pair_name = name.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    luch::pair(&pair_id, &digits)?;
+                    luch::start_virtual_mirror(&pair_id)
+                })
+                .await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.connecting_id = None;
+                match res {
+                    Ok(()) => {
+                        shell.pairing_target = None;
+                        Notice::new(format!(
+                            "Спарено! Виртуальный монитор запущен → {pair_name}"
+                        ))
+                        .push(window, cx);
                     }
                     Err(e) => Notice::error(e).push(window, cx),
                 }
@@ -587,9 +653,49 @@ impl AppShell {
                     .child(add_btn),
             );
 
+        let pairing_card: Option<AnyElement> = self.pairing_target.as_ref().map(|(_, pname)| {
+            let submit_e = this.clone();
+            let cancel_e = this.clone();
+            let submit_btn = Command::new("pair-submit-btn", "Спарить и подключить")
+                .icon(Lucide::KeyRound)
+                .primary()
+                .on_trigger(move |window, cx| {
+                    submit_e.update(cx, |s, cx| s.submit_pair_code(window, cx));
+                })
+                .button(env, cx);
+            let cancel_btn = Command::new("pair-cancel-btn", "Отмена")
+                .on_trigger(move |_, cx| {
+                    cancel_e.update(cx, |s, cx| {
+                        s.pairing_target = None;
+                        cx.notify();
+                    });
+                })
+                .button(env, cx)
+                .ghost();
+
+            fiber::prim::surface(Surface::Elevated, cx)
+                .p_4()
+                .gap_3()
+                .child(SectionHeader::new(format!("Спаривание с {pname}")))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_end()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(TextField::new(&self.pair_code_field).label("6-значный код")),
+                        )
+                        .child(submit_btn)
+                        .child(cancel_btn),
+                )
+                .into_any_element()
+        });
+
         let content = v_flex()
             .gap_4()
             .p_4()
+            .children(pairing_card)
             .child(clients_block)
             .child(settings_card);
 
