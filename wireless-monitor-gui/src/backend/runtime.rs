@@ -143,6 +143,10 @@ context.modules = [
         mic_port: u16,
     ) -> Result<usize, String> {
         self.stop_client();
+        // Ensure no stale luch-recv from an earlier run holds port 47800.
+        let _ = Command::new("pkill").args(["-x", "luch-recv"]).status();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+
         let bin = find_binary("luch-recv")
             .ok_or("luch-recv не найден — соберите через ./build.sh client")?;
 
@@ -151,11 +155,17 @@ context.modules = [
             return Err("Выберите хотя бы один монитор".into());
         }
 
-        for mon in &enabled {
+        for (idx, mon) in enabled.iter().enumerate() {
+            if idx > 0 {
+                // Stagger startup so monitor 1 binds 47800/47802 first and GStreamer scans cleanly.
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
             let cfg_dir = Self::config_base().join(format!("mon-{}", mon.name));
             let _ = fs::create_dir_all(&cfg_dir);
+            let gst_reg = Self::state_dir().join(format!("gst-registry-{}.bin", mon.name));
             let mut cmd = Command::new(&bin);
             cmd.env("XDG_CONFIG_HOME", &cfg_dir)
+                .env("GST_REGISTRY", &gst_reg)
                 .args([
                     "--allow",
                     "--name",
