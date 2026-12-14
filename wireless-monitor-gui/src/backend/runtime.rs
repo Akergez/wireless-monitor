@@ -15,6 +15,7 @@ pub struct Runtime {
     pub client_receivers: Vec<(String, Child)>,
     pub client_mic: Option<Child>,
     pub pairing_code: Arc<Mutex<Option<String>>>,
+    pub client_status_line: Arc<Mutex<Option<String>>>,
 }
 
 impl Runtime {
@@ -177,8 +178,20 @@ context.modules = [
                 .map_err(|e| format!("luch-recv ({}): {e}", mon.name))?;
             if let Some(stderr) = child.stderr.take() {
                 let slot = self.pairing_code.clone();
+                let status_slot = self.client_status_line.clone();
+                let log_file_path = Self::state_dir().join(format!("mon-{}.log", mon.name));
                 std::thread::spawn(move || {
+                    use std::io::Write as _;
+                    let mut logf = fs::File::create(&log_file_path).ok();
                     for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                        if let Some(f) = logf.as_mut() {
+                            let _ = writeln!(f, "{line}");
+                        }
+                        if line.contains("decodes ")
+                            && let Ok(mut g) = status_slot.lock()
+                        {
+                            *g = Some(line.clone());
+                        }
                         if let Some(code) = extract_pairing_code(&line)
                             && let Ok(mut g) = slot.lock()
                         {
@@ -249,6 +262,9 @@ context.modules = [
             let _ = c.wait();
         }
         if let Ok(mut g) = self.pairing_code.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.client_status_line.lock() {
             *g = None;
         }
     }

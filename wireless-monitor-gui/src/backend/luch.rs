@@ -17,6 +17,8 @@ trait Luch1 {
     fn stats(&self, id: &str) -> zbus::Result<String>;
     fn add_receiver(&self, link: &str) -> zbus::Result<String>;
     fn pair(&self, id: &str, code: &str) -> zbus::Result<String>;
+    fn cancel_pair(&self, id: &str) -> zbus::Result<bool>;
+    fn forget(&self, id: &str) -> zbus::Result<()>;
 }
 
 #[derive(Clone, Debug)]
@@ -110,4 +112,16 @@ pub fn pair(id: &str, code: &str) -> Result<String, String> {
     proxy()?
         .pair(id, code)
         .map_err(|e| format!("pair: {e}"))
+}
+
+pub fn cancel_pair(id: &str) {
+    if let Ok(p) = proxy() {
+        let _ = p.cancel_pair(id);
+    }
+}
+
+pub fn forget(id: &str) -> Result<(), String> {
+    proxy()?
+        .forget(id)
+        .map_err(|e| format!("forget: {e}"))
 }

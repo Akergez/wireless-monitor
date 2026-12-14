@@ -47,6 +47,7 @@ struct AppShell {
     receivers: Vec<ReceiverInfo>,
     connecting_id: Option<String>,
     pairing_target: Option<(String, String)>,
+    pairing_error: Option<String>,
     pair_code_field: Entity<TextFieldState>,
     server_mic_enabled: bool,
     max_fps: u32,
@@ -60,6 +61,7 @@ struct AppShell {
     prefer_pcm: bool,
     server_ip_field: Entity<TextFieldState>,
     pairing_code: Option<String>,
+    client_status_line: Option<String>,
 
     // Diagnostics state
     checks: Vec<CheckItem>,
@@ -117,6 +119,7 @@ impl AppShell {
             receivers: Vec::new(),
             connecting_id: None,
             pairing_target: None,
+            pairing_error: None,
             pair_code_field,
             server_mic_enabled: false,
             max_fps: 60,
@@ -128,6 +131,7 @@ impl AppShell {
             prefer_pcm: false,
             server_ip_field,
             pairing_code: None,
+            client_status_line: None,
             checks: Vec::new(),
             _subscriptions: subs,
         };
@@ -148,12 +152,13 @@ impl AppShell {
                     .background_executor()
                     .spawn(async move { luch::list_receivers() })
                     .await;
-                let (client_running, server_mic_running, pairing) = {
+                let (client_running, server_mic_running, pairing, status_line) = {
                     let mut rt = runtime.lock().unwrap();
                     let cr = rt.client_running();
                     let sm = rt.server_mic_running();
                     let code = rt.pairing_code.lock().ok().and_then(|g| g.clone());
-                    (cr, sm, code)
+                    let st = rt.client_status_line.lock().ok().and_then(|g| g.clone());
+                    (cr, sm, code, st)
                 };
                 let alive = this.update(cx, |shell, cx| {
                     match res {
@@ -171,6 +176,7 @@ impl AppShell {
                     shell.client_running = client_running;
                     shell.server_mic_enabled = server_mic_running;
                     shell.pairing_code = pairing;
+                    shell.client_status_line = status_line;
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -335,10 +341,14 @@ impl AppShell {
                         Notice::new(msg).push(window, cx);
                     }
                     Err(e) => {
-                        if e.contains("asks for pairing") || e.contains("luchctl pair") {
+                        if e.contains("asks for pairing")
+                            || e.contains("luchctl pair")
+                            || e.contains("luchctl forget")
+                        {
                             shell.pairing_target = Some((id.clone(), name.clone()));
+                            shell.pairing_error = Some(e.clone());
                             Notice::new(format!(
-                                "{name} запросил спаривание — введите 6-значный код выше"
+                                "{name} требует спаривание — введите 6-значный код или нажмите «Сбросить пару»"
                             ))
                             .push(window, cx);
                         } else {
@@ -384,12 +394,50 @@ impl AppShell {
                 match res {
                     Ok(()) => {
                         shell.pairing_target = None;
+                        shell.pairing_error = None;
                         Notice::new(format!(
                             "Спарено! Виртуальный монитор запущен → {pair_name}"
                         ))
                         .push(window, cx);
                     }
-                    Err(e) => Notice::error(e).push(window, cx),
+                    Err(e) => {
+                        shell.pairing_error = Some(e.clone());
+                        Notice::error(e).push(window, cx);
+                    }
+                }
+                shell.refresh_receivers(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn forget_and_repair(&mut self, id: String, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.connecting_id = Some(id.clone());
+        self.pairing_error = None;
+        cx.notify();
+        let bg_id = id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    luch::cancel_pair(&bg_id);
+                    let _ = luch::forget(&bg_id);
+                    luch::start_virtual_mirror(&bg_id)
+                })
+                .await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.connecting_id = None;
+                match res {
+                    Ok(()) => {
+                        shell.pairing_target = None;
+                        Notice::new(format!("Подключено → {name}")).push(window, cx);
+                    }
+                    Err(e) => {
+                        shell.pairing_target = Some((id.clone(), name.clone()));
+                        shell.pairing_error = Some(e.clone());
+                        Notice::new("Пара сброшена — введите новый 6-значный код с клиента")
+                            .push(window, cx);
+                    }
                 }
                 shell.refresh_receivers(window, cx);
             });
@@ -653,9 +701,14 @@ impl AppShell {
                     .child(add_btn),
             );
 
-        let pairing_card: Option<AnyElement> = self.pairing_target.as_ref().map(|(_, pname)| {
+        let pairing_card: Option<AnyElement> = self.pairing_target.as_ref().map(|(pid, pname)| {
             let submit_e = this.clone();
+            let forget_e = this.clone();
             let cancel_e = this.clone();
+            let pid_forget = pid.clone();
+            let pname_forget = pname.clone();
+            let pid_cancel = pid.clone();
+
             let submit_btn = Command::new("pair-submit-btn", "Спарить и подключить")
                 .icon(Lucide::KeyRound)
                 .primary()
@@ -663,20 +716,41 @@ impl AppShell {
                     submit_e.update(cx, |s, cx| s.submit_pair_code(window, cx));
                 })
                 .button(env, cx);
+            let forget_btn = Command::new("pair-forget-btn", "Сбросить пару")
+                .icon(Lucide::RefreshCw)
+                .on_trigger(move |window, cx| {
+                    forget_e.update(cx, |s, cx| {
+                        s.forget_and_repair(pid_forget.clone(), pname_forget.clone(), window, cx)
+                    });
+                })
+                .button(env, cx)
+                .ghost();
             let cancel_btn = Command::new("pair-cancel-btn", "Отмена")
                 .on_trigger(move |_, cx| {
+                    let cancel_id = pid_cancel.clone();
+                    cx.background_executor()
+                        .spawn(async move { luch::cancel_pair(&cancel_id) })
+                        .detach();
                     cancel_e.update(cx, |s, cx| {
                         s.pairing_target = None;
+                        s.pairing_error = None;
                         cx.notify();
                     });
                 })
                 .button(env, cx)
                 .ghost();
 
+            let err_banner = self.pairing_error.as_ref().map(|err| {
+                Banner::new("pair-err-banner", err.clone())
+                    .tone(Tone::Warning)
+                    .icon(IconName::TriangleAlert)
+            });
+
             fiber::prim::surface(Surface::Elevated, cx)
                 .p_4()
                 .gap_3()
                 .child(SectionHeader::new(format!("Спаривание с {pname}")))
+                .children(err_banner)
                 .child(
                     h_flex()
                         .gap_2()
@@ -687,6 +761,7 @@ impl AppShell {
                                 .child(TextField::new(&self.pair_code_field).label("6-значный код")),
                         )
                         .child(submit_btn)
+                        .child(forget_btn)
                         .child(cancel_btn),
                 )
                 .into_any_element()
@@ -742,12 +817,21 @@ impl AppShell {
                 .tone(Tone::Info)
                 .icon(Lucide::KeyRound)
         } else if self.client_running {
-            Banner::new(
-                "cli-running",
-                "Клиент активен — мониторы объявлены в сети, можно подключаться с сервера",
-            )
-            .tone(Tone::Success)
-            .icon(Lucide::Radio)
+            let msg = match &self.client_status_line {
+                Some(line) if line.contains("decodes nothing") => {
+                    format!("Клиент запущен, но декодеры не найдены: {line}")
+                }
+                Some(line) => format!("Клиент активен · {line}"),
+                None => "Клиент активен — мониторы объявлены в сети, можно подключаться с сервера".into(),
+            };
+            let tone = if msg.contains("decodes nothing") {
+                Tone::Danger
+            } else {
+                Tone::Success
+            };
+            Banner::new("cli-running", msg)
+                .tone(tone)
+                .icon(Lucide::Radio)
         } else {
             Banner::new(
                 "cli-idle",
@@ -870,26 +954,27 @@ impl AppShell {
         let stop_e = this.clone();
         let ref_e = this.clone();
 
+        let primary_cli_cmd = if self.client_running {
+            Command::new("cli-stop-primary", "Остановить клиент")
+                .icon(Lucide::Square)
+                .primary()
+                .on_trigger(move |window, cx| {
+                    stop_e.update(cx, |s, cx| s.stop_client(window, cx));
+                })
+        } else {
+            Command::new("cli-start", "Запустить клиент")
+                .icon(Lucide::Play)
+                .primary()
+                .on_trigger(move |window, cx| {
+                    start_e.update(cx, |s, cx| s.start_client(window, cx));
+                })
+        };
+
         Screen::new("client-screen", "Режим клиента")
             .subtitle("Отдать мониторы, динамики, микрофон и клавомышь серверу")
             .root(true)
             .banner(Some(banner))
-            .command(
-                Command::new("cli-start", "Запустить клиент")
-                    .icon(Lucide::Play)
-                    .primary()
-                    .on_trigger(move |window, cx| {
-                        start_e.update(cx, |s, cx| s.start_client(window, cx));
-                    }),
-            )
-            .command(
-                Command::new("cli-stop", "Стоп")
-                    .icon(Lucide::Square)
-                    .destructive()
-                    .on_trigger(move |window, cx| {
-                        stop_e.update(cx, |s, cx| s.stop_client(window, cx));
-                    }),
-            )
+            .command(primary_cli_cmd)
             .command(
                 Command::new("cli-refresh", "Обновить мониторы")
                     .icon(Lucide::RefreshCw)
