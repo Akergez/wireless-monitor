@@ -7,7 +7,9 @@ set -euo pipefail
 
 BIN="${NIRI_VIRTUAL_BIN:-}"
 if [[ -z "$BIN" ]]; then
-    if command -v biri >/dev/null 2>&1; then
+    if [[ -x /usr/local/bin/niri ]]; then
+        BIN="/usr/local/bin/niri"
+    elif command -v biri >/dev/null 2>&1; then
         BIN="biri"
     else
         BIN="niri"
@@ -15,15 +17,13 @@ if [[ -z "$BIN" ]]; then
 fi
 
 # Try direct syntax first (what luchd passes: `msg create-virtual-output ...`)
-if "$BIN" "$@" 2>/dev/null; then
-    exit 0
-fi
+err="$("$BIN" "$@" 2>&1)" && exit 0
 
-# Fallback: insert `action` after `msg` for builds where virtual-output is an Action
-if [[ "${1:-}" == "msg" && "${2:-}" != "action" ]]; then
+# Fallback only when this binary doesn't know the direct subcommand
+if [[ "${1:-}" == "msg" && "${2:-}" != "action" && "$err" == *"unrecognized subcommand"* ]]; then
     shift
     exec "$BIN" msg action "$@"
 fi
 
-# Re-run to surface the real error message
-exec "$BIN" "$@"
+printf '%s\n' "$err" >&2
+exit 1
