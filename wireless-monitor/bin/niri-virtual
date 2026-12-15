@@ -5,6 +5,17 @@
 # and `niri msg action create-virtual-output ...`.
 set -euo pipefail
 
+# Auto-discover live NIRI_SOCKET if unset or stale (e.g. luchd survived a niri restart/re-login).
+if [[ -z "${NIRI_SOCKET:-}" || ! -S "${NIRI_SOCKET:-}" ]]; then
+    rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    for sock in $(ls -t "$rt"/niri.*.sock 2>/dev/null || true); do
+        if [[ -S "$sock" ]]; then
+            export NIRI_SOCKET="$sock"
+            break
+        fi
+    done
+fi
+
 BIN="${NIRI_VIRTUAL_BIN:-}"
 if [[ -z "$BIN" ]]; then
     if [[ -x /usr/local/bin/niri ]]; then
