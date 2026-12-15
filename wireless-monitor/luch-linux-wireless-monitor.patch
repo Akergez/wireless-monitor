@@ -1565,26 +1565,53 @@ index 5476ddc..e657c80 100644
              }
          };
 diff --git a/luchd/src/enc.c b/luchd/src/enc.c
-index 15fb838..d356168 100644
+index 15fb838..6b0cd89 100644
 --- a/luchd/src/enc.c
 +++ b/luchd/src/enc.c
-@@ -116,12 +116,12 @@ LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, i
-     c->gop_size = INT16_MAX; c->keyint_min = INT16_MAX;
+@@ -117,20 +117,41 @@ LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, i
      c->flags |= AV_CODEC_FLAG_CLOSED_GOP | AV_CODEC_FLAG_LOW_DELAY;
      c->flags2 |= AV_CODEC_FLAG2_FAST;
--    c->bit_rate = c->rc_max_rate = (int64_t)kbps * 1000;
+     c->bit_rate = c->rc_max_rate = (int64_t)kbps * 1000;
 -    c->rc_buffer_size = (int)((int64_t)kbps * 1000 / fps); // one-frame VBV: no frame overshoots the link
-+    c->bit_rate = (int64_t)kbps * 1000;
-+    c->rc_max_rate = (int64_t)kbps * 1500;
-+    c->rc_buffer_size = (int)((int64_t)kbps * 1000 / 2); // 500ms HRD buffer so Intel iHD VBR doesn't clamp QP to 51
++    c->rc_buffer_size = (int)((int64_t)kbps * 1000 / 2);
      c->color_range = AVCOL_RANGE_MPEG; BT709(c);
--    // Fastest driver preset (target usage 7), as ALVR uses on Intel: less motion search on the EUs.
+     // Fastest driver preset (target usage 7), as ALVR uses on Intel: less motion search on the EUs.
      const char *cl = getenv("LUCH_CL");
--    c->compression_level = cl ? atoi(cl) : 7;
-+    c->compression_level = cl ? atoi(cl) : 4;
+     c->compression_level = cl ? atoi(cl) : 7;
++    const char *rc_mode = getenv("LUCH_RC_MODE");
++    if (!rc_mode || !rc_mode[0]) rc_mode = "CQP";
++    const char *qp_env = getenv("LUCH_QP");
++    const char *qp = (qp_env && qp_env[0]) ? qp_env : "22";
++    const char *lp_env = getenv("LUCH_LOW_POWER");
++    int try_lp = !lp_env || strcmp(lp_env, "0") != 0;
++
      AVDictionary *o = NULL;
      av_dict_set(&o, "async_depth", "1", 0);
-     av_dict_set(&o, "rc_mode", "VBR", 0);
+-    av_dict_set(&o, "rc_mode", "VBR", 0);
++    av_dict_set(&o, "rc_mode", rc_mode, 0);
++    if (!strcmp(rc_mode, "CQP")) av_dict_set(&o, "qp", qp, 0);
+     av_dict_set(&o, "idr_interval", "2147483647", 0);
+     av_dict_set(&o, "sei", "0", 0);
++    if (try_lp) av_dict_set(&o, "low_power", "1", 0);
+     // A Miracast sink was promised a profile in M4 (Samsung decodes Constrained Baseline only).
+     if (profile) av_dict_set(&o, "profile", profile, 0);
+     r = avcodec_open2(c, codec, &o);
+     av_dict_free(&o);
++    if (r < 0 && try_lp) {
++        // Fallback for drivers/codecs without low_power entrypoint (e.g. AMD VA-API).
++        o = NULL;
++        av_dict_set(&o, "async_depth", "1", 0);
++        av_dict_set(&o, "rc_mode", rc_mode, 0);
++        if (!strcmp(rc_mode, "CQP")) av_dict_set(&o, "qp", qp, 0);
++        av_dict_set(&o, "idr_interval", "2147483647", 0);
++        av_dict_set(&o, "sei", "0", 0);
++        if (profile) av_dict_set(&o, "profile", profile, 0);
++        r = avcodec_open2(c, codec, &o);
++        av_dict_free(&o);
++    }
+     if (r < 0) { char what[64]; snprintf(what, sizeof what, "open %s", codec_name); fail(err, errlen, what, r); goto bad; }
+     e->pkt = av_packet_alloc();
+     return e;
 diff --git a/luchd/src/input/inject.rs b/luchd/src/input/inject.rs
 index daf4bed..0dbcb18 100644
 --- a/luchd/src/input/inject.rs
