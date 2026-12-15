@@ -1564,6 +1564,27 @@ index 5476ddc..e657c80 100644
                  }
              }
          };
+diff --git a/luchd/src/enc.c b/luchd/src/enc.c
+index 15fb838..d356168 100644
+--- a/luchd/src/enc.c
++++ b/luchd/src/enc.c
+@@ -116,12 +116,12 @@ LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, i
+     c->gop_size = INT16_MAX; c->keyint_min = INT16_MAX;
+     c->flags |= AV_CODEC_FLAG_CLOSED_GOP | AV_CODEC_FLAG_LOW_DELAY;
+     c->flags2 |= AV_CODEC_FLAG2_FAST;
+-    c->bit_rate = c->rc_max_rate = (int64_t)kbps * 1000;
+-    c->rc_buffer_size = (int)((int64_t)kbps * 1000 / fps); // one-frame VBV: no frame overshoots the link
++    c->bit_rate = (int64_t)kbps * 1000;
++    c->rc_max_rate = (int64_t)kbps * 1500;
++    c->rc_buffer_size = (int)((int64_t)kbps * 1000 / 2); // 500ms HRD buffer so Intel iHD VBR doesn't clamp QP to 51
+     c->color_range = AVCOL_RANGE_MPEG; BT709(c);
+-    // Fastest driver preset (target usage 7), as ALVR uses on Intel: less motion search on the EUs.
+     const char *cl = getenv("LUCH_CL");
+-    c->compression_level = cl ? atoi(cl) : 7;
++    c->compression_level = cl ? atoi(cl) : 4;
+     AVDictionary *o = NULL;
+     av_dict_set(&o, "async_depth", "1", 0);
+     av_dict_set(&o, "rc_mode", "VBR", 0);
 diff --git a/luchd/src/input/inject.rs b/luchd/src/input/inject.rs
 index daf4bed..0dbcb18 100644
 --- a/luchd/src/input/inject.rs
